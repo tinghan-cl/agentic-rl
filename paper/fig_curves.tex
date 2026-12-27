@@ -1,0 +1,28 @@
+\begin{figure}[t]
+\centering
+\begin{minipage}[t]{0.49\textwidth}\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.97\linewidth,height=5.6cm,xlabel={iteration},ylabel={Held-out-550 $\deltaavg$ (greedy)},xtick={0,1,2,3},xmin=-0.2,xmax=3.2,grid=major,grid style={gray!20},legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north,legend columns=3},title={\small Held-out-550},title style={font=\small}]
+\addplot[black,mark=*] coordinates {(0,0.5224) (1,0.5675) (2,0.5669) (3,0.5772)}; \addlegendentry{R0}
+\addplot[blue!70!black,mark=square*] coordinates {(0,0.4790) (1,0.4982) (2,0.5220) (3,0.5198)}; \addlegendentry{G1}
+\addplot[red!70!black,mark=triangle*] coordinates {(0,0.4919) (1,0.4382) (2,0.3114) (3,0.2421)}; \addlegendentry{T1}
+\addplot[orange!85!black,mark=diamond*] coordinates {(0,0.4880) (1,0.4573) (2,0.3651) (3,0.3324)}; \addlegendentry{T2}
+\addplot[gray,dashed] coordinates {(-0.2,0.5050) (3,0.5050)}; \addlegendentry{RFT (start)}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.49\textwidth}\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.97\linewidth,height=5.6cm,xlabel={iteration},ylabel={train89 $\deltaavg$ (greedy)},xtick={0,1,2,3},xmin=-0.2,xmax=3.2,grid=major,grid style={gray!20},legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north,legend columns=3},title={\small train89},title style={font=\small}]
+\addplot[black,mark=*] coordinates {(0,0.7401) (1,0.7593) (2,0.7385) (3,0.7414)}; \addlegendentry{R0}
+\addplot[blue!70!black,mark=square*] coordinates {(0,0.7295) (1,0.7424) (2,0.7453) (3,0.7461)}; \addlegendentry{G1}
+\addplot[red!70!black,mark=triangle*] coordinates {(0,0.7062) (1,0.6166) (2,0.4763) (3,0.4514)}; \addlegendentry{T1}
+\addplot[orange!85!black,mark=diamond*] coordinates {(0,0.6958) (1,0.6226) (2,0.5228) (3,0.5047)}; \addlegendentry{T2}
+\addplot[gray,dashed] coordinates {(-0.2,0.7287) (3,0.7287)}; \addlegendentry{RFT (start)}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\caption{Greedy $\deltaavg$ per iteration for every arm (iteration 0 replays identical trajectories in all arms, so the first update is exactly paired; iterations 1--3 are on-policy). Left: held-out-550. Right: train89 (training pool). The dashed line is the RFT checkpoint every arm starts from.}
+\label{fig:curves}
+\end{figure}

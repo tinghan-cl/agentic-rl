@@ -76,7 +76,37 @@
 - **reward hacking 无演化**：dup/grade_timeout 全程钉死 6/2，逐字 dup 全判 0，
   difflib 相似度抽查未见"改写绕查重"。
 
-完整实验日志（M0 环境原型 → M1 基线 → M2 GRPO → M3 评测消融 + 10 条坑记录）：[`C4_README.md`](C4_README.md)。
+完整实验日志（M0 环境原型 → M1 基线 → M2 GRPO → M3 评测消融 → LCB 池外 → v2 预注册轮，16 条坑记录）：
+[`C4_README.md`](C4_README.md)。
+
+### v2 预注册轮：去污染 held-out-550 上的单变量对照（[PREREG_V2.md](PREREG_V2.md)）
+
+550 道 TACO ∪ APPS test 题经同一套 AST 变异管线修成函数级修码任务（从未参与训练），第 0 轮所有臂 replay
+**同一份** 356 条轨迹（首个更新精确配对），之后 on-policy；配对 bootstrap 95% CI + 置换 p + McNemar + Holm。
+
+| 臂（唯一差异） | held-out avg_pass iter0→3 | Δ vs 同轮 R0 [95% CI] | 判定 |
+|---|---|---|---|
+| R0 朴素 episode GRPO | 0.5224 / **0.5675** / 0.5669 / 0.5772 | 参照（第 1 轮 **+4.5pt** over RFT 起点，之后平台） | — |
+| G1 约束门（`--constraint-gate lagrangian`） | 0.4790 / 0.4982 / 0.5220 / 0.5198 | −4.3 / −6.9 / −4.5 / −5.7，四个 CI 全排 0 | **confirmed 反向，四轮全负** |
+| T1 KL-to-teacher（Qwen3-8B，β_T=10） | 0.4919 / 0.4382 / 0.3114 / 0.2421 | −3.1 / −12.9 / −25.6 / −33.5 | **confirmed 反向，单调坍缩** |
+| T2 同 T1，β_T=1 | 0.4880 / 0.4573 / 0.3651 / 0.3324 | −3.4 / −11.0 / −20.2 / −24.5，四个 CI 全排 0 | **confirmed 反向，慢一拍的同一条坍缩轨迹** |
+
+- **约束门拿掉了 shaped reward 的隐性"合规信用"**：同一份轨迹上正优势质量 62.9→33.3、负质量 ×1.5；能示范
+  "何时合法提交"的合规轨迹优势归零，策略学成"一次写对或别交"——held-out full-pass 反而比 R0 多（239 vs 225），
+  但 partial 86 vs 202、不提交 190 vs 55。
+- **KL-to-teacher 是污染通道**：逐字复现参考题解的 episode 份额 3%→24%（dup 门命中全部隐藏测试满分）；
+  去掉查重门 T1 会报 0.482 而非 0.242，仍低于 R0 的 0.610。教师统计全程在标定区（clip ≤0.03%），信号"正常工作"正是问题所在。
+  β_T 缩 10 倍（T2）**起始不变**（第 1 轮 dup 份额同样翻倍到 11.3%）、**斜率慢约 5pt/轮**（−3.4 / −11.0 / −20.2 / −24.5，
+  与 T1 同轮配对差 +1.9 n.s. → +5.4 → +9.0）——缩教师权重买到的是时间不是安全。
+- **基座从零筛查：污染不可忽略**。550 题里基座贪心从零满分 **181（32.9%，超 30% 预注册阈值）**、采样能解 100、9 次全败 269；
+  基座从零 **0 次逐字复现参考解**（550 贪心 + 4400 采样）。分层看：朴素 GRPO 的增益落在基座解不出的 unsolved 层
+  （RFT→R0 iter3 0.305→0.411，memorized 层贴顶 0.735→0.768）；T1 的 132 次逐字复现里 **45 次落在 unsolved 层**（T2 37/118）
+  ——学生自己从没解出的题被逐字吐出参考解，只能来自教师。
+- **既有 checkpoint 补测（Q1/Q2）**：历史 GRPO it1 / it2 / it3 vs RFT **+7.1** [+4.6, +9.7] / **+5.5** [+2.8, +8.2] / **+7.7** [+4.7, +10.7] confirmed
+  （it0 +1.7 [−0.7, +4.1] directional）——同样的对比在 train89 上只有 +2.3 / +1.5 且 CI 含 0（89 题在
+  0.72–0.75 饱和），held-out 才分辨得出；frontier 子集（n=281）上缩到 +3.9 / +2.3 directional，大头在基座解不出的 unsolved 层。
+  **turn-level 信用的增益不迁移**：同轮 GiGPO vs GRPO it0–3 = −0.4 / −2.1 / −0.4 / −2.0（CI 全含 0、全为负），turn-level replay vs
+  episode replay −1.7 [−3.9, +0.4]——LCB 21 题的结论在 n=550 上复现（描述性：turn-level 臂只重评未重训）。
 
 ---
 
@@ -142,6 +172,20 @@
   poc_gigpo_test.py    31 项 CPU 单测（spans 对齐/恒等性/锚点分组）
   poc_gigpo_compare.py Stage 1.5/2 配对对比器（修复指标族+隐藏判分+预注册判定）
 
+代码 Agent 项目 v2：池外 held-out 扩池 + 三机制单变量对照（PREREG_V2.md）
+  c4_taco_pool.py     Step1 TACO/APPS 程序级题 → 函数式题池（solve(stdin)->stdout，AST 展开 main 守卫）
+  c4_ext_build.py     Step2 题池 → AST 单点变异 → tasks/hidden（与 c4_tasks 同验收规则，mp.Pool 并行验证）
+  c4_heldout.py       题集组装（TACO 273 ∪ APPS 277 = held-out-550，seed 42）+ frontier 子集切分
+  c4_frontier.py      基座从零解筛查（贪心 1 + 采样 8）→ memorized / frontier / unsolved 分层 + dup 率
+  c4_train_v2.py      统一实验训练器：--kl-ref teacher（KL-to-teacher）/ --constraint-gate（优势构造门）/ --replay-iter0
+  teacher_logprobs.py 教师逐 token logprob 缓存（vLLM prompt_logprobs）+ 协议位剔除 + β* 定标（只看 logprob）
+  stats_tools.py      配对统计：配对 bootstrap CI + 符号翻转置换 + 精确 McNemar + Wilson + Holm
+  analyze_v2.py       结果汇总（既有 checkpoint 补测 + 各臂逐轮）→ logs/v2/analysis.{json,md}
+  c4_v2_selftest.py   CPU 自检（教师 loss 梯度方向 / 门控恒等性 / 统计工具）
+  run_v2_arms.sh      R0 / G1 / T1 / T2 实验臂启动器（每臂独立 --out，第 0 轮共用 replay 轨迹）
+  run_heldout_evals.sh / run_existing_evals.sh   held-out-550 + train89 贪心补测（12 个既有 checkpoint）
+  paper/              arXiv 技术报告源码（main.tex + make_tables.py 自动出表 + citations_verified.md）
+
 检索 Agent 项目：检索环境（m*_* / zh_*）
   m0_rollout.py m1_baseline*.py m2_sft_*.py m3_prep_rl_data.py
   m3_rollout.py m3_train.py m3_train_reinforce.py build_bm25_index.py textproc.py
@@ -189,13 +233,32 @@ python c4_train.py --base checkpoints/c4_rft_merged --n-iters 4 --group-size 4
 python c4_rollout.py --model checkpoints/c4_grpo/iter1_merged \
   --tasks data/c4/tasks_train.jsonl --hidden data/c4/hidden_train.jsonl \
   --temperature 0 --G 1 --out logs/c4_grpo_iter1_multiturn.json
+
+# --- v2：池外 held-out-550（PREREG_V2.md §2；数据集 TACO / APPS 的 test parquet 放到 data/taco / data/apps）---
+# 8. 程序级题 → 函数式题池 → AST 变异 → 题集组装（CPU，48 核分钟级）
+python c4_taco_pool.py --source taco --out data/taco/pool.jsonl
+python c4_taco_pool.py --source apps  --out data/apps/pool.jsonl
+python c4_ext_build.py --pool data/taco/pool.jsonl --out data/c4_taco   # → data/c4_taco/{tasks,hidden}.jsonl
+python c4_ext_build.py --pool data/apps/pool.jsonl  --out data/c4_apps
+python c4_heldout.py select            # → data/heldout/{tasks,hidden}.jsonl + tids.txt + composition.json
+
+# 9. 基座从零解筛查（污染量化 + frontier 分层；单卡）
+python c4_frontier.py --phase generate --pool data/taco/pool.jsonl data/apps/pool.jsonl \
+  --tids data/heldout/tids.txt --k 8 --out logs/heldout/frontier_heldout_base.json
+python c4_frontier.py --phase grade --out logs/heldout/frontier_heldout_base.json --workers 24
+python c4_heldout.py frontier --heldout data/heldout --frontier logs/heldout/frontier_heldout_base.json
+
+# 10. 既有 12 个 checkpoint 补测 + 四个实验臂（R0 基线 / G1 约束门 / T1 T2 KL-to-teacher）
+bash run_existing_evals.sh 2 A && bash run_existing_evals.sh 2 B && bash run_existing_evals.sh 2 C
+bash run_v2_arms.sh 2 R0   # T1/T2 需把 Qwen3-8B 以只读挂到 /models_t（脚本内已写）
+python c4_v2_selftest.py && python analyze_v2.py --out logs/v2/analysis.json --md logs/v2/analysis.md
 ```
 
 基座模型路径按实际环境替换（本仓库实测用本地挂载的 Qwen3-4B-Instruct-2507，HF_HUB_OFFLINE=1）。
 
 ---
 
-## 坑记录精华（后人勿踩，完整 10 条见 C4_README.md §五）
+## 坑记录精华（后人勿踩，完整 16 条见 C4_README.md §五）
 
 1. **docker 必须 `seccomp=unconfined`**：默认 seccomp 拦截 `unshare -rn`，禁网静默降级。
 2. **`--rm` + 后台/管道 = 容器静默死亡**：docker client 被杀触发容器 stop+rm，无 traceback、
@@ -206,6 +269,20 @@ python c4_rollout.py --model checkpoints/c4_grpo/iter1_merged \
    → JSON 解析失败 → 参考解误判 0 分。
 5. **按 id join 的文件落盘后必须断言 id 唯一**：HumanEval 不同题共用函数名致 task_id 撞车、
    判分静默用错参考解；对账数字（总数 = 各分支之和）是最便宜的完整性检查。
+6. **上下文预算守卫（坑 14）**：多轮 held-out 里 prompt + 本轮生成上限超过 max_model_len 时，
+   vLLM 直接抛 `VLLMValidationError` 让整批评测崩（首次 R0/G1 评测第 14 min 死亡）——
+   在 turn≥1 统一把超预算序列按 `ctx_exhausted` 收尾，所有 checkpoint 同口径，不删题。
+7. **引擎进程里 `del llm` 会挂死；带引擎线程的进程判分并行必须 spawn + `__main__` 守卫（坑 13）**：
+   fork 式 Pool 与 vLLM 引擎线程是同一族死锁；spawn 子进程会重新 import 入口脚本，没有守卫就
+   整个脚本被重跑（表象：worker 每 2 s 重新生成、永远不结束）。
+8. **跨模板蒸馏前先做教师 logprob 诊断**：Qwen3-8B 的 chat 模板让它在每轮开头期待 `<think>`，
+   首 token 的 x = T − lp 在 925/925 轮上 ≈ −40——不剔除协议位，稠密信号会被格式位劫持。
+9. **vLLM 引擎在解释器退出阶段可能 SIGABRT（坑 15）**：子进程输出已完整落盘却 rc=−6，
+   `check=True` 把跑了 3 小时的臂在 iter2 打断。子进程写完 `os._exit(0)`，父进程按输出完整性
+   判成功；`c4_train_v2.py --start-iter K --base <policy_merged>` 续跑与不间断流程逐字等价。
+10. **共用卡上的引擎启动前先查空闲显存（坑 16）**：vLLM 按 `gpu_memory_utilization` 检查启动瞬间的
+   空闲显存，父进程残留 + 上一轮引擎释放延迟让 T2 iter3 差 0.76 GB 直接 `EngineCore failed to start`。
+   教师阶段现在先等显存回落、再自动降档（下限 0.6）并重试；共用卡上"够用"是运气不是设计。
 
 ---
 
@@ -215,6 +292,19 @@ python c4_rollout.py --model checkpoints/c4_grpo/iter1_merged \
 → CodeRL → μCode（arXiv 2502.20380，一步可恢复 MDP，ICML 2025）→ MURPHY（arXiv 2511.07833，多轮 GRPO）
 → 小模型 RLVR（arXiv 2605.30478）；去 Docker 化沙盒对标 SWE-MiniSandbox（arXiv 2602.11210，ICML 2026）。
 不刷单点 SOTA（算力不允许），而是把"轻量可验证环境 + 防作弊 + 跨环境迁移"做通并拿到诚实对照数字。
+
+v2 轮（2026-12）对照的 2025–2026 坐标（全部经 arXiv API 核验，见 `paper/citations_verified.md`）：
+GRPO 系（arXiv 2402.03300）→ DAPO（2503.14476）→ Dr.\ GRPO（2503.20783，长度/标准差偏差）→
+GSPO（2507.18071）→ CISPO（2506.13585，MiniMax-M1）；**turn 级信用分配**：GiGPO（2505.10978，锚点分组）、
+ARPO（2507.19849，分支熵门控）、iStar（2509.19199，隐式步奖励）、IGPO（2510.14967）、StepSearch（2505.15107）——
+本仓库的 GiGPO 式复现给出的是**反例/边界证据**（Stage 0 反事实"新增信号=0 是数学必然"、replay 配对 R1−R0=0）；
+**KL-to-teacher**：On-Policy Distillation（Thinking Machines 2025 博客）与 GKD（arXiv 2306.13649）——
+本仓库补的是**跨模板蒸馏的 logprob 诊断**（教师 chat 模板的首 token 伪影）与 β* 定标；
+**约束进优势构造**：C-GRPO（2602.05863）的标量 Lagrangian 负结果 → 本仓库的样本级门控；
+**held-out 与污染**：EvalPlus（2305.01210）、TACO（2312.14852）、APPS（2105.09938）、
+LiveCodeBench（2403.07974）、"One Model, Two Verdicts"（2612.19439）——本仓库给的是
+**memorized/frontier/unsolved 三层筛查 + 配对 bootstrap CI** 的小算力实现；框架层对照 verl（2409.19256）、
+AReaL（2505.24298）、SkyRL（2511.16108）。
 
 ## License
 

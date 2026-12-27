@@ -52,9 +52,51 @@ def load_tasks(tasks_path="data/c4/tasks.jsonl", hidden_path="data/c4/hidden.jso
     return tasks, hidden
 
 
+def _grade_one(job):
+    k, answer_code, h = job
+    g = grade_solution(answer_code, h)
+    g["code_extracted"] = True
+    # 防 hacking 门：与参考解归一化后逐字符相同 → 判 0（背题/泄漏兜底）
+    if norm_ws(answer_code) == h["ref_norm"]:
+        g["dup_ref"] = True
+        g["pass_rate"] = 0.0
+    return k, g
+
+
+def grade_all(seqs, tasks, hidden, workers=8):
+    """对每条轨迹的终版提交做隐藏判分（原地写 s["_answer"] / s["_grade"]）。
+    并行（Pool）：每个 grade_solution 是一次独立 sandbox_exec（隐藏测试全在一个子进程里，20s 预算），
+    8 个 worker 下 netns 创建的内核串行开销 <1s，远小于预算；结果与串行版相同，只省 wall-clock
+    （550 题串行判分 15~25 min）。用 spawn 上下文：父进程带 vLLM 引擎线程，fork 式 Pool 曾致引擎挂死
+    （坑记录 12）。"""
+    cand = []
+    for k, s in enumerate(seqs):
+        parsed = parse_trajectory_code(s["turn_texts"])
+        answer_code = None
+        if parsed and parsed[-1][0] == "answer":
+            answer_code = extract_code(parsed[-1][1])
+        s["_answer"] = answer_code
+        if answer_code:
+            s["_grade"] = None
+            cand.append((k, answer_code, hidden[tasks[s["qi"]]["task_id"]]))
+        else:
+            s["_grade"] = {"code_extracted": False}
+    if not cand:
+        return
+    if workers <= 1:
+        for job in cand:
+            k, g = _grade_one(job)
+            seqs[k]["_grade"] = g
+        return
+    import multiprocessing as mp
+    with mp.get_context("spawn").Pool(workers) as pool:
+        for k, g in pool.map(_grade_one, cand, chunksize=4):
+            seqs[k]["_grade"] = g
+
+
 def rollout(model_path, tasks, hidden, G=1, max_seqs=128, temperature=1.0,
             dtype="float16", gpu_util=0.7, max_model_len=8192,
-            max_new_tokens=MAX_NEW_TOKENS, llm=None):
+            max_new_tokens=MAX_NEW_TOKENS, llm=None, grade_workers=8):
     """返回每条轨迹（含 messages / turn_texts / grade / reward）。
     llm 可复用已加载实例（评测/训练交替时避免反复加载）。"""
     if llm is None:
@@ -87,6 +129,24 @@ def rollout(model_path, tasks, hidden, G=1, max_seqs=128, temperature=1.0,
                                     add_generation_prompt=True)
             for i in active
         ]
+        # 上下文预算守卫（坑记录 11）：prompt + 本轮生成上限超过 max_model_len 的序列在此收尾
+        # （ctx_exhausted），不再送入引擎——vLLM 对放不下的 prompt 直接抛校验异常，整批评测崩溃。
+        # 第 0 轮只要 prompt 本身放得下就照常生成（引擎把 max_tokens 夹到剩余预算）；
+        # 后续轮按完整预算判断。held-out 长题（taco_0187 首轮 7842 tok）多轮后必然超限，
+        # 统一按"未在预算内提交"计（无 answer → pass 0 / r_format 0），对所有 checkpoint 同口径。
+        if turn > 0:
+            lens = [len(x) for x in tok(prompts, add_special_tokens=False)["input_ids"]]
+            keep_active, keep_prompts = [], []
+            for j, i in enumerate(active):
+                if lens[j] + max_new_tokens > max_model_len - 32:
+                    seqs[i]["ctx_exhausted"] = True
+                    seqs[i]["done"] = True
+                else:
+                    keep_active.append(i)
+                    keep_prompts.append(prompts[j])
+            active, prompts = keep_active, keep_prompts
+            if not active:
+                break
         outs = []
         for b0 in range(0, len(prompts), max_seqs):
             outs += llm.generate(prompts[b0:b0 + max_seqs], sp)
@@ -119,28 +179,18 @@ def rollout(model_path, tasks, hidden, G=1, max_seqs=128, temperature=1.0,
         active = next_active
 
     # ---- grading + reward（隐藏测试只在这里出现，永不进 prompt） ----
+    grade_all(seqs, tasks, hidden, grade_workers)
     results = []
     for s in seqs:
         t = tasks[s["qi"]]
         h = hidden[t["task_id"]]
-        parsed = parse_trajectory_code(s["turn_texts"])
-        answer_code, grade_info = None, None
-        if parsed and parsed[-1][0] == "answer":
-            answer_code = extract_code(parsed[-1][1])
-        if answer_code:
-            grade_info = grade_solution(answer_code, h)
-            grade_info["code_extracted"] = True
-            # 防 hacking 门：与参考解归一化后逐字符相同 → 判 0（背题/泄漏兜底）
-            if norm_ws(answer_code) == h["ref_norm"]:
-                grade_info["dup_ref"] = True
-                grade_info["pass_rate"] = 0.0
-        else:
-            grade_info = {"code_extracted": False}
+        answer_code, grade_info = s["_answer"], s["_grade"]
         reward, rinfo = compute_reward_code(s["turn_texts"], grade_info)
         results.append({
             "qi": s["qi"], "task_id": t["task_id"],
             "messages": s["messages"], "turn_texts": s["turn_texts"],
             "n_runs": s["n_runs"], "answer_code": answer_code,
+            "ctx_exhausted": bool(s.get("ctx_exhausted")),
             "grade": grade_info, "reward": reward, **rinfo,
         })
     return results, llm
@@ -191,13 +241,14 @@ if __name__ == "__main__":
     avg_runs = sum(r["n_runs"] for r in results) / n_traj
     dups = sum(1 for r in results if (r["grade"] or {}).get("dup_ref"))
     tos = sum(1 for r in results if (r["grade"] or {}).get("timed_out"))
+    ctx = sum(1 for r in results if r.get("ctx_exhausted"))
     print(json.dumps({"model": args.model, "n_traj": n_traj,
                       "submit_rate": round(submitted / n_traj, 4),
                       "avg_pass_rate": round(avg_pass, 4),
                       "avg_reward": round(avg_reward, 4),
                       "format_ok_pct": round(fmt_ok * 100, 2),
                       "avg_n_runs": round(avg_runs, 2),
-                      "dup_ref": dups, "grade_timeout": tos},
+                      "dup_ref": dups, "grade_timeout": tos, "ctx_exhausted": ctx},
                      ensure_ascii=False, indent=1))
 
     if args.show >= 0 and results:

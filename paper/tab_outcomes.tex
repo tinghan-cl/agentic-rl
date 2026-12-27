@@ -1,0 +1,27 @@
+\begin{table}[t]
+\centering\scriptsize
+\caption{Outcome breakdown of the greedy held-out evaluation (550 tasks) per arm and iteration: tasks fully solved, solved partially, submitted but scoring zero, and episodes ending without an answer (of which the number that had exhausted the five-run budget), plus context-exhausted episodes.}
+\label{tab:outcomes}
+\begin{tabular}{llrrrrrrr}
+\toprule
+arm & iter & avg & full & partial & zero (ans.) & no ans. & \quad of which $\geq$5 runs & ctx\\
+\midrule
+R0 & 0 & 0.522 & 227 & 119 & 40 & 164 & 163 & 2\\
+R0 & 1 & 0.567 & 231 & 167 & 55 & 97 & 96 & 1\\
+R0 & 2 & 0.567 & 232 & 171 & 58 & 89 & 88 & 2\\
+R0 & 3 & 0.577 & 225 & 202 & 68 & 55 & 54 & 2\\
+G1 & 0 & 0.479 & 224 & 72 & 27 & 227 & 226 & 2\\
+G1 & 1 & 0.498 & 227 & 82 & 22 & 219 & 218 & 2\\
+G1 & 2 & 0.522 & 243 & 82 & 23 & 202 & 201 & 2\\
+G1 & 3 & 0.520 & 239 & 86 & 35 & 190 & 189 & 2\\
+T1 & 0 & 0.492 & 227 & 74 & 41 & 208 & 207 & 1\\
+T1 & 1 & 0.438 & 204 & 64 & 68 & 214 & 213 & 2\\
+T1 & 2 & 0.311 & 147 & 43 & 126 & 234 & 232 & 2\\
+T1 & 3 & 0.242 & 118 & 24 & 136 & 272 & 271 & 1\\
+T2 & 0 & 0.488 & 227 & 73 & 43 & 207 & 206 & 1\\
+T2 & 1 & 0.457 & 210 & 71 & 66 & 203 & 202 & 2\\
+T2 & 2 & 0.365 & 176 & 43 & 110 & 221 & 220 & 3\\
+T2 & 3 & 0.332 & 154 & 45 & 121 & 230 & 229 & 1\\
+\bottomrule
+\end{tabular}
+\end{table}

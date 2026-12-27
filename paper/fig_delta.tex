@@ -1,0 +1,12 @@
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.6\textwidth,height=6cm,xlabel={iteration},ylabel={paired $\deltaavg$ vs R0 (points)},xtick={0,1,2,3},xmin=-0.2,xmax=3.2,grid=major,grid style={gray!20},legend style={font=\scriptsize,at={(0.5,-0.3)},anchor=north,legend columns=3},extra y ticks={0},extra y tick labels={},extra y tick style={grid=major,grid style={black!60}}]
+\addplot[blue!70!black,mark=square*,error bars/.cd,y dir=both,y explicit] coordinates {(0,-4.34) +=(0,2.53) -=(0,2.52) (1,-6.93) +=(0,3.29) -=(0,3.37) (2,-4.50) +=(0,3.18) -=(0,3.26) (3,-5.74) +=(0,3.36) -=(0,3.34)}; \addlegendentry{G1 vs R0}
+\addplot[red!70!black,mark=triangle*,error bars/.cd,y dir=both,y explicit] coordinates {(0,-3.05) +=(0,3.10) -=(0,3.07) (1,-12.93) +=(0,4.10) -=(0,4.20) (2,-25.55) +=(0,4.42) -=(0,4.28) (3,-33.51) +=(0,4.45) -=(0,4.42)}; \addlegendentry{T1 vs R0}
+\addplot[orange!85!black,mark=diamond*,error bars/.cd,y dir=both,y explicit] coordinates {(0,-3.44) +=(0,2.93) -=(0,3.01) (1,-11.01) +=(0,3.86) -=(0,3.93) (2,-20.19) +=(0,4.40) -=(0,4.41) (3,-24.48) +=(0,4.62) -=(0,4.50)}; \addlegendentry{T2 vs R0}
+\end{axis}
+\end{tikzpicture}
+\caption{Paired difference against R0 at the same iteration on the held-out 550 tasks (points) with 95\% paired bootstrap intervals over tasks (bars). Iteration 0 is exactly paired (same trajectories); later iterations are on-policy, so intervals include sampling noise between arms.}
+\label{fig:delta}
+\end{figure}

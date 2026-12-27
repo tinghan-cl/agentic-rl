@@ -519,6 +519,45 @@ RL 才在多步行为内部提质量。要让"修复"涌现，杠杆在：**多 
     真实路径验证 init 24.19s。完整取证链见 `ENGINE_HANG_RCA.md`。
     教训：容器挂死先看活体早期信号（引擎 init ~1min 内应出现
     "Loading model from scratch"），别等 OOM/traceback——死锁两者都没有。
+12. **netns 创建在 3.10 内核是全局串行的（~11 次/秒）**：沙盒每次执行都
+    `unshare -rn`，建池验证 24 进程并发时单次 namespace 创建 2.2s（最长 4.6s），
+    把 3s 单 case 超时打成**假超时**（159/290 变异体被判"资源型异常"）。
+    修复：区分可信/不可信代码——建池验证只跑数据集自带题解与变异体（可信），
+    关 netns 只保 RLIMIT，0/290 假超时；rollout 判分路径（不可信代码）不动。
+    隐藏判分 `grade_solution` 是单次 sandbox_exec 20s 预算，8 并发下 netns 开销
+    <1s，不受影响（并行判分与串行版 89/89 题结果逐 bit 相同，实测）。
+13. **引擎进程里 `del llm` 会挂死，判分并行必须 spawn + 入口必须有 `__main__` 守卫**：
+    污染筛查脚本初版在同一进程内 `LLM` 生成 → `multiprocessing.Pool` 判分 → `del llm`，
+    100% CPU 单线程挂死（EngineCore 活着、无 Pool worker、无 traceback）。修复：
+    拆成 generate / grade 两个进程（用进程退出代替 `del llm`）。同一条教训的另一面：
+    父进程带 vLLM 引擎线程时不要用 fork 式 Pool（同 #11 死锁族），`c4_rollout.grade_all`
+    用 `get_context("spawn").Pool(8)`；spawn 子进程会重新 import 主模块，**入口脚本没有
+    `if __name__ == "__main__":` 就会无限再 spawn**（本轮自测脚本踩到，容器内 worker 每 2 秒
+    重生一次、`pool.map` 永不返回）。
+14. **上下文预算守卫**：held-out 长题（taco_0187 首轮 prompt 7842 tok；中位数 1065、
+    p99 2373）在 1~5 轮 run+feedback 后 prompt 必然 >8192，vLLM 直接抛校验异常，
+    **整批评测在第 14 分钟崩掉**（R0/G1 各死一次）。修复：`c4_rollout.rollout` 从第 1 轮起
+    对 `prompt + 生成上限 > max_model_len` 的序列收尾（`ctx_exhausted`，无 answer → 0 分），
+    对所有 checkpoint 同口径；第 0 轮只要 prompt 本身放得下仍照常生成（引擎把 max_tokens
+    夹到剩余预算）。评测结果带 `ctx_exhausted` 计数进表。
+15. **vLLM 引擎在解释器退出阶段 SIGABRT**：T1 臂 iter2 的教师缓存已完整落盘（356/356 行），
+    `teacher_logprobs.py` 子进程却在解释器退出时被 EngineCore teardown 竞态打成
+    `terminate called without an active exception` → SIGABRT（rc=−6），父进程
+    `subprocess.run(check=True)` 把整臂打断（03:40 CST，损失约 10 min）。同族问题也会让
+    "训练全部完成"的主进程以 rc=134 退出，下游 `chain_wait.sh` 据此误判失败停链。修复两层：
+    子进程写完输出后 `sys.stdout.flush(); os._exit(0)` 跳过 teardown；`ensure_teacher_cache`
+    以"输出行数 == 轨迹数"判成功而非退出码（半截缓存立刻删除，避免下次 cache hit 污染）。
+    `c4_train_v2.py` 新增 `--start-iter K --base <本臂 policy_merged>` 续跑：常规流程第 k 轮的
+    训练基座与 KL 参考本来就是第 k−1 轮的 policy_merged，第 k 轮轨迹训练前已落盘，所以续跑
+    （复用轨迹 + 缓存）与不间断流程逐字等价；stats 只保留 iter<K 的行，熔断参照取上一完成轮 fmt。
+16. **教师引擎的启动显存门**：vLLM 按 `gpu_memory_utilization` 检查"启动那一刻的空闲显存"。on-policy
+    轮里教师子进程与训练共用一张卡，父进程自己残留 2–5 GB（CUDA 上下文 + 上一轮张量），上一轮
+    EngineCore 子进程释放也有延迟——T2 iter3 时空闲 26.21 GiB vs 需要 26.97 GiB，差 0.76 GB 整臂中断
+    （10:58 CST；iter1/2 恰好够用所以没暴露）。修复：`ensure_teacher_cache` 先等显存回落（≤5 min），
+    仍不够就把 `--gpu-util` 降到刚好放得下（下限 0.6，`--teacher-gpu-util` 为上限），子进程失败同样降档
+    重试 3 次；T2 以 `--start-iter 3 --base checkpoints/c4_v2_T2/policy_merged_T2` 续跑，复用已落盘的
+    356 条 iter3 轨迹（逐字等价）。续跑时父进程干净、无 rollout 引擎，教师拿到整卡。
+    顺带：`torch.cuda.mem_get_info` 要 int 设备号，`'0'` 字符串会报 Invalid device string。
 
 ## 六、里程碑进度
 
@@ -551,3 +590,150 @@ AST 变异管线；easy 12 / medium 7 / hard 2），6 个 checkpoint 同口径�
 train89 迹象；② GiGPO 的 train89 增益未迁移（如实报告）；③ 直答满分率 76.2% 触发
 预注册污染标注（dup=0、hard 层 0/2 为反证，结论以相对比较为主）；④ n=21 单 run、
 窗口紧邻模型发布点，边界随数字一并报告。
+
+## 八、v2 预注册轮：池外 held-out 扩池 + 三个机制的单变量对照（2026-12）
+
+> 预注册文档：[`PREREG_V2.md`](PREREG_V2.md)（任何新训练开跑前落盘，判定规则不后改）。
+> 技术报告草稿：`paper/main.tex`（tectonic 编译）。本节只记"做了什么 + 数字"，
+> 动机与判定规则看预注册。
+
+### 8.1 为什么做
+
+train89 的训练/评测同池，LCB 池外只有 21 题且直答满分率 76%——"GRPO 的增益是池内过拟合
+还是真泛化"（Q1）与"GiGPO 的 train89 增益是否可区分于噪声"（Q2）都答不了；三个设计
+选择——turn 级信用分配、约束门放哪、KL 锚点是谁——从未在同一实验里对照过（Q3/Q4）。
+
+### 8.2 held-out-550 构建（`c4_taco_pool.py` → `c4_ext_build.py` → `c4_heldout.py select`）
+
+- 来源：TACO test（EASY/MEDIUM/MEDIUM_HARD）+ APPS test（introductory/interview），
+  全部从未参与训练；程序→函数封装 `solve(stdin_data: str) -> str`（AST 展开 `__main__` 守卫、
+  StringIO 换 stdin/stdout），可见 assert / 隐藏 harness / 构建验证三处同一个 `_norm`。
+- 参考解：数据集自带候选解按长度升序最多 8 个，封装后须在选中测试上全过且无超时（≤3s/case），
+  取最短合格者；每题 ≤30 case 按输入大小分层抽样，样例必选作可见测试。
+- 变异：与 train89 同一套 `c4_tasks.make_mutants`（seed 42），验收同口径（可见必败、隐藏通过率
+  ∈[0,0.95)、资源型异常判废），隐藏通过率用真实判分器算；参考解 `ast.unparse` 归一化让查重门
+  能拦"改一词照抄"。
+- 组装：TACO 建成 273 全用 ∪ APPS 按难度比例分层抽 277（interview 230 / introductory 47）= **550**。
+
+| 来源 | 原题 | 封装后参考解全过（pool） | 变异建成 | 弃题主因 |
+|---|---|---|---|---|
+| TACO E/M/MH | 600 | 281 | 273 | 无解全过 192、测试 <5 73、首例不过 52 |
+| APPS intro/interview | 3454 | 2418 | 2329 | 测试 <5 697、首例不过 250、无解全过 89、变异无合格 89 |
+
+首轮 prompt 长度（tokenizer 实测）：中位 1065、p95 1649、p99 2373、最长 7842 tok（taco_0187）。
+单 checkpoint 贪心评测（550 题，max_seqs 128）：生成 ~60-75 min + 判分 ~7 min（串行）。
+
+### 8.3 污染量化（`c4_frontier.py`，两阶段）
+
+基座对 pool **原题**从零作答（不给 buggy code）：贪心 1 次 + 温度 1.0 采样 8 次（seed 42），
+同一套 `grade_solution` + 查重门。分层：memorized（贪心满分=污染上界）/ frontier（贪心未满分但
+8 采样 ≥1 全过）/ unsolved（9 次全败）。主表报全部 550 题，frontier 子集作次要结论；
+memorized >30% 时结论必须标注"污染不可忽略"。两阶段：`--phase generate`（GPU，落 raw）→
+`--phase grade`（CPU，Pool 24；单次 sandbox 20s 预算，netns 开销可忽略）。
+
+### 8.4 统计口径（`stats_tools.py` → `analyze_v2.py`）
+
+任意两 checkpoint 同题集配对：Δavg_pass 的配对 bootstrap 95% CI（10k，seed 0）+ 符号翻转置换
+p（10k）+ full_pass 精确 McNemar + Wilson；多对照 Holm。判定：**confirmed**（CI 排 0 且 Holm
+p<0.05）/ **directional**（CI 含 0 但同向且 |Δ|≥1pt）/ **null**。
+
+### 8.5 新实验臂（`c4_train_v2.py` + `run_v2_arms.sh`，单变量 + iter0 配对 replay）
+
+所有臂同 train89 / 同超参 / seed 42 / `--replay-iter0 checkpoints/c4_grpo/iter0_rollouts.jsonl`
+→ 第 0 轮消费同一份轨迹（完美配对，教师缓存逐 bit 相同），其后 on-policy。每轮存 LoRA + 合并
+→ 贪心评测 train89 + held-out-550。
+
+| 臂 | 唯一差异 | 假设 |
+|---|---|---|
+| R0 | = c4_train.py 基线（shaped 奖励、k3 KL β=0.05 锚 SFT 初始策略） | 参照 |
+| G1 | `--reward-mode outcome --constraint-gate lagrangian --lam 1`：合规子集内归一化，违规轨迹 a=−λ | 全败组也有信号；格式项不污染结果优势 |
+| T1 | `--kl-ref teacher --kl-beta 0 --beta-teacher 10`：on-policy distillation 自 Qwen3-8B | 教师在行处稠密信号 |
+| T2 | 同 T1，`--beta-teacher 1` | β 敏感性 |
+
+**教师信号的两条实测发现（训练前）**：① Qwen3-8B 的 chat 模板让它在每个 assistant 轮开头期待
+`<think>` 特殊 token，首 token（`<`）的 x = T − lp 在 925/925 轮 ≈ −40（A_t ≈ −1，会系统性压低
+每个开轮 token）；SFT 自创标记同样惊讶（`<run_code>` 的 `>` ≈ −14，闭合标记 −8~−17）。
+→ **协议位剔除**（`teacher_logprobs.protocol_mask_positions`：每轮首 token + 开头/结尾协议标记，
+共 6746 位 = 6.2% assistant token）。② β* 定标 `1/mean|A_t|`：剔除后 eligible 108606 token，
+mean|A_t| = 0.0895（clip 20，裁剪占比 0.023%）→ β* raw 11.2 → **β*=10**（1-2-5 取整），T2 = 1。
+
+### 8.6 保真度门与结果
+
+保真度门：R0 第 0 轮（replay）贪心 train89 **0.7401**，与历史 replay R0（0.7401）完全一致 → PASS。
+（G1 两次重跑的第 0 轮 train89 为 0.7183 / 0.7295——同轨迹、同 seed 下 fp16 非确定性仍会翻转
+1 题；R0 两次均 0.7401。不主张逐 bit 复现，只主张配对比较。）
+
+结果表（`analyze_v2.py` → `logs/v2/analysis.md`；Δ = held-out-550 avg_pass 相对 R0 **同轮**的配对差 pt，
+配对 bootstrap 95% CI（10k，seed 0）+ 符号翻转置换 p + Holm；第 0 轮三臂消费同一份 replay 轨迹，唯一差异 = 目标函数）：
+
+| 轮 | R0 | G1（约束门） | T1（β_T=10） | T2（β_T=1） |
+|---|---|---|---|---|
+| 0 replay | 0.5224 | **−4.3** [−6.9, −1.8] confirmed（反向） | −3.1 [−6.1, +0.0] directional（反向） | **−3.4** [−6.4, −0.5] confirmed（反向） |
+| 1 | 0.5675 | **−6.9** [−10.3, −3.6] confirmed（反向） | **−12.9** [−17.1, −8.8] confirmed（反向） | **−11.0** [−14.9, −7.1] confirmed（反向） |
+| 2 | 0.5669 | **−4.5** [−7.8, −1.3] confirmed（反向） | **−25.6** [−29.8, −21.1] confirmed（反向） | **−20.2** [−24.6, −15.8] confirmed（反向） |
+| 3 | 0.5772 | **−5.7** [−9.1, −2.4] confirmed（反向） | **−33.5** [−37.9, −29.1] confirmed（反向） | **−24.5** [−29.0, −19.9] confirmed（反向） |
+
+绝对 avg_pass（iter0→3）：held-out R0 0.5224 / 0.5675 / 0.5669 / 0.5772，G1 0.4790 / 0.4982 / 0.5220 / 0.5198，
+T1 0.4919 / 0.4382 / 0.3114 / 0.2421，T2 0.4880 / 0.4573 / 0.3651 / 0.3324；train89 R0 0.7401 / 0.7593 / 0.7385 / 0.7414，
+G1 0.7295 / 0.7424 / 0.7453 / 0.7461（iter2–3 与 R0 配对差 +0.7 / +0.5，null），T1 0.7062 / 0.6166 / 0.4763 / 0.4514，
+T2 0.6958 / 0.6226 / 0.5228 / 0.5047（−4.4 directional / −13.7 / −21.6 / −23.7 confirmed 反向）。
+
+四条读法（数字见 `logs/v2/analysis.md` 的结果分解 / 优势质量核算两表）：
+
+1. **朴素 episode GRPO 是真实基线**。R0 第 1 轮 on-policy 在去污染 held-out 上 **+4.5pt**（0.5224→0.5675），
+   之后平台（0.5669 / 0.5772，±1pt 内）；held-out 无合法答案的 episode 164→97→89→55（提交率 70%→90%），
+   训练侧 fmt 90→97%、违规轨迹 61→35。"机制 vs R0"的问题因此不是"有没有帮上忙"，而是**有没有把本来会涨的分拉低**。
+2. **约束门四轮全负（G1，Q3 主判据不成立且反向）**。机制 = 门拿掉了 shaped reward 里的**隐性合规信用**：
+   同一份 356 条 replay 轨迹上，R0 口径正优势质量 62.9、G1 口径 33.3（×0.53），负质量 −62.8→−94.3（×1.5）；
+   3 合规 1 违规的 10 组里正优势轨迹 27→7，1 合规 3 违规的 5 组正信号清零。负优势压的是"用完 5 轮仍 run_code"
+   这类轨迹的全部 token，却没有一条轨迹的 token 被往上推——能示范"何时合法提交"的合规轨迹优势恰为 0。
+   结果策略学成"一次写对或别交"：held-out full-pass 比 R0 多（iter3 239 vs 225，不显著），partial 86 vs 202，
+   不提交 190 vs 55；训练池 iter2 起追平 R0（null），训练侧违规 61→73（R0 61→35）——门在训练池里也没教会合规。
+3. **KL-to-teacher 单调坍缩（T1，Q4 主判据不成立且反向）**。held-out dup 门命中：起点 R0 17 → T1 各轮 34→65→124→132
+   （6.2%→24.0%；R0 四轮稳定 17–20 ≈ 3%），
+   **命中全部是隐藏测试满分 = 逐字复现参考题解**；ungated 口径 T1 iter2/3 为 0.537 / 0.482（gated 0.311 / 0.242），
+   仍低于 R0 的 0.603 / 0.610——查重门不翻转结论，只让通道可见。训练侧 fmt 仍 84–91%、教师统计全程在标定区
+   （clip ≤0.022%、masked 5.4–6.4%），所以这是向"教师记忆的题解"漂移，不是格式崩塌、也不会触发熔断。
+   **蒸馏是污染通道**：对 4B 学生训练数据的去污染管不住 8B 教师的记忆；评测路径里保留查重门是 cheapest 的探测器。
+4. **弱教师锚（T2）四轮齐：同一条坍缩轨迹，慢一拍**。第 0 轮与 T1 不可区分（0.4880 vs 0.4919，−3.4 [−6.4, −0.5]；
+   dup 27 介于 R0 17 / T1 34 之间）；第 1 轮 **−11.0**（dup 62 = 11.3%，与 T1 的 11.8% 同步翻倍；与 T1 同轮配对差 +1.9，
+   CI 含 0）；第 2 轮 **−20.2**（dup 103 = 18.7%，vs T1 +5.4 [+2.0, +8.8]）；第 3 轮 **−24.5** [−29.0, −19.9]
+   （dup 118 = 21.5%，ungated 0.547；vs T1 +9.0 [+5.8, +12.3]，McNemar 58/22）；train89 −4.4 / −13.7 / −21.6 / −23.7。
+   预注册单调性检验读法：**起始不依赖 β_T**（两臂第 1 轮 dup 份额同步翻倍）、**斜率依赖 β_T**（约 5pt/轮）——
+   "蒸馏 = 污染通道"对强度稳健，不是 β*=10 的强度效应；缩教师权重买到的是时间不是安全。教师统计全程在标定区
+   （adv 均值 −0.016 / −0.021 / +0.004 / −0.015，clip ≤0.02%，masked 5.5–5.9%）。
+5. **污染分层（基座从零筛查，`c4_frontier.py`）**：550 题里基座贪心从零满分 **181（32.9%，超 30% 预注册阈值 →
+   所有 held-out 结论标注"污染不可忽略"）**、frontier 100（18.2%）、unsolved 269（48.9%）；pass@9 51.1%；
+   APPS 38.6% vs TACO 27.1%、introductory 51.1% vs MEDIUM_HARD 21.9%。基座从零 **0 次逐字复现参考解**
+   （550 贪心 + 4400 采样）——后续 T1/T2 的逐字复现不是学生自己的记忆。分层 × 结果（`analyze_v2.py` "基座从零分层"节）：
+   (a) 朴素 GRPO 的增益落在 unsolved 层（RFT 0.305 → R0 iter3 0.411；历史 GRPO it3 0.438），memorized 层贴顶 0.735→0.768——
+   **不是在抬背题分，是在加解**；(b) T1 的 132 次逐字复现里 **45 次落在基座 9 次全败的 unsolved 层**（memorized 61 / frontier 26；
+   T2 37/55/26），且 memorized 层从 0.703 跌到 0.362——既毁掉学生会做的题，又在不会的题上逐字吐参考解：文本只能来自教师；
+   (c) G1 的 unsolved 层停在 0.265–0.313（R0 0.319→0.411）——门扣分的恰恰是"再交一次就可能对"的难题。
+   坑：gpu-util 0.9 在 V100 上 8 采样长 prompt 批量生成 OOM（kernel 工作区 108 MiB），生成阶段用 0.7（55 min）+ 判分 12 min。
+
+**既有 checkpoint 补测（Q1/Q2）**（全部 12 个 merged checkpoint，同一口径；完整表见 `PREREG_V2.md` §5.3 / `logs/v2/analysis.md`）：
+
+| checkpoint | held-out avg_pass | vs RFT（n=550） | 同轮配对 | frontier 子集 vs RFT（n=281） |
+|---|---|---|---|---|
+| base（多轮基座） | 0.1841 | **−32.1** [−36.4, −27.6] | — | **−40.1** [−47.2, −33.0] |
+| rft（冷启动起点） | 0.5050 | ref | — | ref |
+| replay_R0 / replay_R1 | 0.5282 / 0.5112 | +2.3 [+0.1, +4.7] d / +0.6 null | R1 vs R0 **−1.7** [−3.9, +0.4] d 反向 | +2.7 d / −0.3 null |
+| grpo_it0 / it1 / it2 / it3 | 0.5220 / 0.5763 / 0.5604 / 0.5818 | +1.7 d / **+7.1** [+4.6, +9.7] / **+5.5** [+2.8, +8.2] / **+7.7** [+4.7, +10.7] | it0 vs replay_R0 −0.6 null | （it1/it2/it3）+3.9 [+0.6, +7.1] / +3.3 [+0.0, +6.6] / +2.3 d |
+| gigpo_it0 / it1 / it2 / it3 | 0.5181 / 0.5552 / 0.5569 / 0.5623 | +1.3 d / **+5.0** / **+5.2** / **+5.7** confirmed | vs 同轮 GRPO −0.4 null / **−2.1** [−4.3, +0.1] d 反向 / −0.4 null / −2.0 null | +0.7 null / +2.3 d / +3.7（raw p=0.037）/ +1.7 null |
+
+6. **Q1：GRPO 的 train89 增益迁移到去污染 held-out，而且不是背题分**。grpo_it1 / it2 / it3 vs rft 在 550 题上 +7.1 / +5.5 / +7.7 confirmed
+   （W/L 134/40、129/50、143/54），与 v2 新臂 R0 的 +4.5（iter0→1）/ +7.2（it3 vs rft）同向同量级；train89 上同样的对比只有
+   +2.3 / +1.4 / +1.5、CI 全含 0——89 题在 0.72–0.75 饱和，held-out 才分辨得出。两条限定一起报：
+   frontier 子集（n=281）上只剩 +3.9 / +3.3 / +2.3 directional（Holm 后均不 confirmed），增益大头在 unsolved 层（RFT 0.305 → 0.410 / 0.438，memorized 层
+   0.735 → 0.772 / 0.763 贴顶）；污染不可忽略（§8.3 的 32.9%）。
+7. **Q2：turn-level 信用的 train89 增益不迁移——LCB 21 题的结论在 n=550 上复现**。同轨迹 turn-level replay（replay_R1）vs
+   episode replay −1.7 [−3.9, +0.4] directional 反向；历史 GiGPO 臂 vs 同轮 GRPO：it0 −0.4 null、it1 **−2.1** [−4.3, +0.1]
+   directional 反向、it2 −0.4 null、it3 −2.0 null——四轮 CI 全含 0、点估计全为负；原 run 里 train89 贪心峰值
+   0.7561 vs 0.7414 的领先在 held-out 上方向相反。描述性结论（turn-level 臂未在配对协议下重训），不作为与 G1/T1 同等级的配对阴性结果。
+8. 复现核对：历史 grpo_it0 vs 本轮 replay_R0 −0.6 [−2.9, +1.7] null；base 多轮 0.1841（无答案 72%）、gated/unGated 口径下各
+   checkpoint dup 稳定在 3–4%（表 `tab_dup`）。
+
+**运行事故（如实记录）**：T1 在 iter2 教师缓存落盘后被 vLLM 退出阶段 SIGABRT 打断（坑 15），以 `--start-iter 2`
+续跑且复用打断前的 356 条轨迹与缓存——与不间断流程逐字等价（每轮训练基座本就是上一轮 policy_merged）。
+T2 在 iter3 轨迹落盘后教师引擎因启动时空闲显存差 0.76 GB 启动失败（坑 16），同样以 `--start-iter 3` 续跑复用轨迹。

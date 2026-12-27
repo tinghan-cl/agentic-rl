@@ -1,0 +1,40 @@
+\begin{table}[t]
+\centering\scriptsize
+\caption{Greedy $\deltaavg$ by from-scratch stratum of the base model (held-out 550; strata from Table~\ref{tab:frontier}). \emph{Unsolved} = tasks the base could not solve in nine from-scratch attempts, so gains there cannot be memorisation of the base; \emph{memorized} = tasks the base already solves greedily.}
+\label{tab:strata}
+\begin{tabular}{lrrrr}
+\toprule
+policy & memorized (181) & frontier (100) & unsolved (269) & all (550)\\
+\midrule
+Base multi-turn & 0.341 & 0.211 & 0.068 & 0.184\\
+RFT (iteration start) & 0.735 & 0.627 & 0.305 & 0.505\\
+Replay R0 (epi., iter) & 0.754 & 0.668 & 0.324 & 0.528\\
+Replay R1 (turn-level, iter) & 0.743 & 0.604 & 0.321 & 0.511\\
+GRPO iter 0 & 0.742 & 0.645 & 0.328 & 0.522\\
+GRPO iter 1 & 0.772 & 0.669 & 0.410 & 0.576\\
+GRPO iter 2 & 0.762 & 0.669 & 0.384 & 0.560\\
+GRPO iter 3 & 0.763 & 0.640 & 0.438 & 0.582\\
+GiGPO iter 0 & 0.738 & 0.642 & 0.325 & 0.518\\
+GiGPO iter 1 & 0.747 & 0.668 & 0.384 & 0.555\\
+GiGPO iter 2 & 0.763 & 0.677 & 0.373 & 0.557\\
+GiGPO iter 3 & 0.751 & 0.646 & 0.404 & 0.562\\
+\midrule
+R0 iter 0 & 0.765 & 0.630 & 0.319 & 0.522\\
+R0 iter 1 & 0.764 & 0.651 & 0.405 & 0.567\\
+R0 iter 2 & 0.769 & 0.666 & 0.394 & 0.567\\
+R0 iter 3 & 0.768 & 0.679 & 0.411 & 0.577\\
+G1 iter 0 & 0.740 & 0.583 & 0.265 & 0.479\\
+G1 iter 1 & 0.743 & 0.628 & 0.285 & 0.498\\
+G1 iter 2 & 0.811 & 0.620 & 0.291 & 0.522\\
+G1 iter 3 & 0.764 & 0.634 & 0.313 & 0.520\\
+T1 iter 0 & 0.703 & 0.589 & 0.313 & 0.492\\
+T1 iter 1 & 0.639 & 0.476 & 0.289 & 0.438\\
+T1 iter 2 & 0.447 & 0.248 & 0.244 & 0.311\\
+T1 iter 3 & 0.362 & 0.232 & 0.165 & 0.242\\
+T2 iter 0 & 0.681 & 0.599 & 0.317 & 0.488\\
+T2 iter 1 & 0.684 & 0.514 & 0.284 & 0.457\\
+T2 iter 2 & 0.541 & 0.297 & 0.272 & 0.365\\
+T2 iter 3 & 0.443 & 0.286 & 0.275 & 0.332\\
+\bottomrule
+\end{tabular}
+\end{table}

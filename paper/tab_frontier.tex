@@ -1,0 +1,20 @@
+\begin{table}[t]
+\centering\small
+\caption{Contamination screening of the held-out 550 tasks: base model solving the original problems from scratch (one greedy + eight samples at temperature 1.0, same hidden tests and duplicate gate). Greedy full = memorised (upper bound on ``already mastered''); pass@9 = greedy or any sample passes; dup = greedy answer whitespace-equal to the dataset's reference solution.}
+\label{tab:frontier}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Slice & $n$ & memorized & frontier & unsolved & greedy full & pass@9 & dup\\
+\midrule
+All & 550 & 181 & 100 & 269 & 32.9 & 51.1 & 0.0\\
+apps & 277 & 107 & 43 & 127 & 38.6 & 54.2 & 0.0\\
+taco & 273 & 74 & 57 & 142 & 27.1 & 48.0 & 0.0\\
+\midrule
+EASY & 81 & 27 & 17 & 37 & 33.3 & 54.3 & 0.0\\
+MEDIUM & 96 & 26 & 27 & 43 & 27.1 & 55.2 & 0.0\\
+MEDIUM\_HARD & 96 & 21 & 13 & 62 & 21.9 & 35.4 & 0.0\\
+interview & 230 & 83 & 39 & 108 & 36.1 & 53.0 & 0.0\\
+introductory & 47 & 24 & 4 & 19 & 51.1 & 59.6 & 0.0\\
+\bottomrule
+\end{tabular}
+\end{table}

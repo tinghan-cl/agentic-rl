@@ -1,0 +1,978 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[round]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{itemsep=1pt,topsep=2pt}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+
+% 待回填数字用的红色方框（定稿后正文已无 \pending；表格/宏由 paper/make_tables.py 生成）
+\newcommand{\pending}[1]{\textcolor{red}{\fbox{#1}}}
+\newcommand{\deltaavg}{\Delta_{\text{avg}}}
+\newcommand{\Aturn}{A^{\text{turn}}}
+\newcommand{\run}[1]{\texttt{<run\_code>}#1\texttt{</run\_code>}}
+\newcommand{\ans}{\texttt{<answer>}}
+\newcommand{\code}[1]{\texttt{#1}}
+\emergencystretch=1.5em  % 行首 run-in 小标题 + 不可断的数字/代码块时避免 overfull
+\input{macros}  % paper/make_tables.py 生成：污染分层计数等正文引用数字（免手抄）
+
+\title{Constraint Gates and Teacher Anchors versus Plain GRPO for Multi-Turn Code Repair:\\
+A Preregistered Single-Variable Study on a De-contaminated 550-Task Held-Out Benchmark}
+\author{Liang Chen\thanks{Code, data, preregistration and logs: \url{https://github.com/chenliang19912/agentic-rl}. All experiments were run on a single NVIDIA V100 32\,GB per arm.}}
+\date{December 27, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reinforcement learning with verifiable rewards (RLVR) is now the standard way to train multi-turn
+tool-use agents, yet most reports evaluate on the training pool with a few dozen tasks and no
+confidence intervals, and the three design choices that matter most for multi-turn code agents---how
+credit is assigned across turns, how behavioural constraints enter the objective, and what the KL
+anchor should be---are usually compared across papers rather than inside one controlled experiment.
+We present (i) a \emph{held-out} benchmark of 550 function-level code-repair tasks built from TACO and
+APPS by AST mutation, together with an explicit \emph{contamination quantification} protocol that
+stratifies every task by whether the base model can already solve it from scratch; (ii) a
+preregistered, single-variable study on a self-built multi-turn GRPO stack
+(Qwen3-4B-Instruct-2507, LoRA, one V100) in which plain episode-level GRPO is compared with two
+mechanisms---constraint gating inside advantage construction, and a KL-to-teacher hybrid objective
+with a Qwen3-8B teacher at two strengths---while earlier turn-level credit assignment checkpoints
+are re-evaluated on the new benchmark; the four new arms consume identical trajectories at
+iteration~0 (exact pairing) and are compared with paired
+bootstrap confidence intervals, sign-flip permutation tests, exact McNemar tests and Holm correction.
+The fidelity gate passes exactly (0.7401 reproduced). Plain episode-level GRPO generalises to
+the new set ($+7.1$ points over the SFT start, 95\% CI $[+4.6,+9.7]$), concentrated on tasks the
+base model cannot solve from scratch; the earlier turn-level credit-assignment gain does not
+transfer ($-2.1$ $[-4.3,+0.1]$ against GRPO at the same iteration; all four iteration pairs
+negative, none confirmed). Under exact pairing, both
+mechanisms \emph{lower} the held-out score at every iteration (constraint gate: $-4.3$ to $-6.9$
+points; KL-to-teacher: $-3.1$ to $-33.5$ at the calibrated strength and $-3.4$ to $-24.5$ at a
+tenth of it), and both failures have an identifiable mechanism: the gate removes the implicit
+compliance credit of the shaped reward, and distillation from the teacher acts as a contamination
+channel---the share of episodes that reproduce the benchmark's reference solution verbatim rises
+from 3\% to 24\%, a third of them on tasks the student never solved from scratch. We also report two measurement findings that we believe generalize: the
+teacher's chat template produces a $-40$~nat log-probability artefact at every turn boundary that
+would hijack a na\"ive distillation signal, and network-namespace creation is kernel-serialised on
+old kernels, which silently turns parallel sandbox grading into fake timeouts.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+RLVR has moved from single-turn math and code to \emph{multi-turn} agents that call tools, read
+their outputs and revise \citep{searchr1,skyrl,areal}. For code agents the canonical instance is
+\emph{repair}: the model sees a buggy function and a failing visible test, runs candidate fixes in a
+sandbox, and submits a final answer that is graded on hidden tests. GRPO \citep{grpo} and its many
+refinements \citep{dapo,drgrpo,gspo,cispo} supply the default optimiser, and a growing line of work
+argues that for multi-turn trajectories the episode-level advantage of GRPO is too coarse: GiGPO
+\citep{gigpo} groups trajectories by repeated environment states, ARPO \citep{arpo} branches at
+high-entropy tool-return points, iStar \citep{istar}, Tree-GRPO \citep{treegrpo} and CARL
+\citep{carl} estimate per-turn contributions with trees or learned baselines.
+
+These mechanisms are almost never compared \emph{inside} one experiment with the same data, seed,
+budget and evaluation. Two further design choices receive even less scrutiny. Constraints on
+behaviour---valid tool syntax, staying within a run budget, not resubmitting the reference
+solution verbatim---are typically folded into a hand-tuned scalar reward; the negative result for
+scalar Lagrangian methods in C-GRPO \citep{cgrpo} suggests this is the wrong place for them. And
+the KL regulariser that keeps the policy near its initialisation is, at the usual $\beta$, almost
+inert once the policy is an SFT checkpoint: with $x\approx 0$ the gradient of the k3 estimator is
+$\sim 5\times10^{-4}$ per token. On-policy distillation \citep{opd} and GKD \citep{gkd} replace the
+anchor with a \emph{stronger teacher} whose token-level signal is dense exactly where outcome
+rewards are sparse; whether that helps a multi-turn agent whose teacher has never seen the agent
+protocol is, to our knowledge, untested.
+
+Finally, there is the evaluation problem. Agent papers routinely report gains of one to three
+points on the same few dozen tasks used for training, with no interval and no de-contamination. In
+our own earlier experiments the base model solved or reproduced verbatim 76.5\% of MBPP+ and
+HumanEval+ from scratch, which forced us to train on the 89 tasks it could \emph{not} solve---a set
+so small that a two-point gain is two tasks.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+\item \textbf{A de-contaminated held-out benchmark.} 550 function-level repair tasks from TACO and
+APPS, built with the same AST-mutation pipeline as the training set, never used for training, and
+stratified by a from-scratch screening of the base model into \emph{memorized}, \emph{frontier} and
+\emph{unsolved} (\S\ref{sec:bench}). Contamination is reported, not assumed away.
+\item \textbf{A preregistered single-variable study} in which plain episode-level GRPO is compared,
+under identical data, seed and budget, with a constraint gate inside advantage construction and a
+KL-to-teacher anchor at two strengths (earlier turn-level credit checkpoints are re-evaluated on
+the new benchmark rather than retrained); every new arm replays the
+\emph{same} iteration-0 trajectories, so that the first update is exactly paired, and all
+comparisons use paired bootstrap CIs, permutation tests, McNemar and Holm correction
+(\S\ref{sec:protocol}). The preregistration, including the decision rules, was written before any
+new training run and is released with the results.
+\item \textbf{Findings.} Plain episode-level GRPO generalises: $+4.5$ points on the de-contaminated
+held-out set after one on-policy iteration over the RFT start (0.522 to 0.567), then a plateau.
+Against that baseline, a constraint gate inside advantage construction \emph{lowers} the held-out
+score at every iteration ($-4.3$ points, 95\% CI $[-6.9,-1.8]$, at the exactly paired first
+update; $-6.9$, $-4.5$ and $-5.7$ at the three on-policy iterations, all four intervals excluding
+zero), yet on the training tasks it is indistinguishable from the baseline from iteration 2 on:
+the gate removes the implicit compliance credit
+of the shaped reward and the policy becomes all-or-nothing---more full solves, half the partial
+solves, twice the non-submissions. KL-to-teacher at the calibrated strength lowers it as well,
+monotonically ($-3.1$ at the first update, then $-12.9$, $-25.6$, $-33.5$): the share of episodes
+that reproduce the benchmark's reference solution verbatim grows from 3\% to 24\%, every one
+passing all hidden tests. Distillation here acts as a contamination channel, and a
+verbatim-reproduction gate is what makes it visible; a third of those episodes (45 of 132 at
+iteration 3) sit on tasks the base model failed in all nine from-scratch attempts, so they are the
+teacher's recall, not the student's. A tenth of the teacher weight ($\beta_T=1$) does not change
+the onset (the verbatim share doubles at the same first update; $-11.0$ points at iteration 1,
+paired gap to the strong anchor $+1.9$, not distinguishable from zero) and only slows the collapse
+($-20.2$ and $-24.5$ at iterations 2 and 3; gap $+5.4$ and $+9.0$).
+Re-evaluated on the new benchmark, the historical GRPO checkpoints reproduce the baseline's gain
+($+7.1$ $[+4.6,+9.7]$ and $+7.7$ $[+4.7,+10.7]$ over RFT), concentrated on the unsolved stratum
+and only directional on the frontier subset; the earlier turn-level credit-assignment gain does
+not transfer (same-iteration GiGPO against GRPO: $-0.4$, $-2.1$, $-0.4$ and $-2.0$ points over
+iterations 0--3, every interval containing zero), replicating at $n=550$ the 21-task
+LiveCodeBench finding. Contamination is not negligible (memorised share 32.9\%,
+above the 30\% threshold fixed in advance) and is reported alongside every number.
+\item \textbf{Two measurement findings} with broader reach: a chat-template artefact that hijacks
+teacher signals at turn boundaries (\S\ref{sec:teacher-diag}), and a kernel-level serialisation of
+network-namespace creation that corrupts parallel sandbox grading (\S\ref{sec:app-infra}).
+\item \textbf{An open-source stack} in which rollout, grading, training, statistics and the
+preregistered analysis run end-to-end on one V100, so that the whole study is reproducible on
+commodity hardware.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{GRPO and its refinements.} GRPO \citep{grpo} replaces the PPO value network with a
+group-relative baseline. DAPO \citep{dapo} decouples clipping and adds dynamic sampling; Dr.~GRPO
+\citep{drgrpo} removes the length and std normalisation biases; GSPO \citep{gspo} scores sequences
+instead of tokens for stability; CISPO \citep{cispo} keeps clipped tokens in the objective. Our
+baseline is the original formulation with the k3 KL estimator and a zero-advantage filter; we do
+not ablate these refinements and keep them fixed across arms.
+
+\paragraph{Turn-level credit assignment.} GiGPO \citep{gigpo} groups trajectories that reach the
+same environment state and computes a step-level advantage in addition to the episode one; ARPO
+\citep{arpo} branches rollouts at tool returns whose first-token entropy is high and credits the
+post-branch turns locally; iStar \citep{istar}, Tree-GRPO \citep{treegrpo} and CARL \citep{carl}
+use trees, learned baselines or counterfactual rollouts. IGPO \citep{igpo} learns a token-level
+value function; StepSearch \citep{stepsearch} uses sub-question decomposition for search agents;
+Search-R1 \citep{searchr1} is the canonical multi-turn search agent. We treat the GiGPO-style
+grouping as our turn-level representative because it needs no extra rollouts.
+
+\paragraph{Constraints in RLHF/RLVR.} Constraint satisfaction is usually enforced by reward shaping
+or by a scalar Lagrangian; C-GRPO \citep{cgrpo} reports negative results for the latter. We instead
+\emph{gate} at the level of advantage construction: compliant trajectories are normalised within
+the compliant subset and violators receive a fixed negative advantage (\S\ref{sec:gate}).
+
+\paragraph{Distillation as a regulariser.} On-policy distillation \citep{opd} and GKD \citep{gkd}
+minimise a reverse-KL surrogate between student and teacher token distributions. In RLVR the same
+quantity appears as a dense per-token advantage $A_t=\exp(T_t-\log\pi_t)-1$; we use it as a
+\emph{replacement} for the KL-to-initialisation anchor (\S\ref{sec:teacher}).
+
+\paragraph{What RLVR actually teaches.} Whether RLVR elicits new reasoning or sharpens existing
+behaviour is contested \citep{limitrlvr,prorol,twoverdicts}. Our repair setting is a
+one-step-recoverable MDP in which ``fix it on the first run'' is the optimal path; our earlier
+analysis found that RL gains came from first-attempt quality and format compliance, not from
+learning to iterate after failure \citep{mucode}.
+
+\paragraph{Staleness and infrastructure.} verl's AgentLoop \citep{verl}, slime, AReaL \citep{areal} and SkyRL
+\citep{skyrl} provide multi-turn RL infrastructure; most assume recent GPUs. Our stack targets
+sm\_70 and a single 32\,GB card.
+
+\paragraph{Code benchmarks and contamination.} LiveCodeBench \citep{lcb} controls staleness by
+release date; SWE-rebench \citep{swerebench}, SWE-bench-Live \citep{swebenchlive}, R2E-Gym
+\citep{r2egym}, SWE-smith \citep{swesmith} and SWE-RL \citep{swerl} build repositories or
+synthetic bugs. Our benchmark is ``function-level SWE-smith'': synthetic single-function bugs from
+real competition problems, validated with real test execution, and screened for contamination
+before any model is evaluated on it.
+
+\section{Setting: a Multi-Turn Code-Repair Agent}
+\label{sec:setting}
+
+\paragraph{Task.} Each task is a buggy Python function with one visible failing test, drawn from
+MBPP+ and HumanEval+ after removing every task the base model (Qwen3-4B-Instruct-2507) could
+already solve greedily or reproduce verbatim; the remaining 89 \emph{train89} tasks form the
+training pool. The agent interacts for at most six turns and may call a sandboxed code runner at
+most five times per episode: a turn is either \code{<run\_code>code</run\_code>} (the environment
+appends the visible test and returns its output, truncated to 1200 characters) or a final
+\code{<answer>```python ... ```</answer>}. The sandbox uses \code{unshare~ -rn} (no network),
+\code{RLIMIT} on CPU time, address space and file size, and a minimal environment.
+
+\paragraph{Reward and hidden grading.} The submitted code is graded on hidden tests
+(EvalPlus ``plus'' cases when available \citep{evalplus}) with a per-case pass rate $r_{\text{pass}}\in[0,1]$. The
+shaped training reward is $R=r_{\text{pass}}+0.2\,r_{\text{format}}-0.2\,r_{\text{over}}$ where
+$r_{\text{format}}=1$ iff every turn is well-formed and the episode ends with exactly one
+answer, and $r_{\text{over}}$ penalises exceeding the budgets. A \emph{duplicate gate} sets
+$r_{\text{pass}}=0$ when the submission is whitespace-normalised equal to the reference
+solution; in the earliest smoke test it caught the model reproducing MBPP solutions verbatim in
+4 of 8 episodes. Evaluation is greedy (temperature 0, one sample per task) and reports
+$\deltaavg$ (mean per-task pass rate) and \emph{full pass} (fraction of tasks with all hidden tests
+passing).
+
+\paragraph{Optimiser.} Our own stack: vLLM 1.3.0 lockstep multi-turn rollout, then HF/PEFT
+training with LoRA ($r{=}32$, $\alpha{=}64$, all linear layers) in fp16, alternating per
+iteration; each iteration samples $G{=}4$ trajectories per task (356 in total), filters
+zero-advantage groups, caps the effective batch at 192 trajectories and takes 24 AdamW steps at
+lr $5\times10^{-6}$. The loss for trajectory $i$ is
+\begin{equation}
+\mathcal{L}_i=-a_i\,\overline{\log\pi_\theta(\tau_i)}+\beta\,\big(e^{x_i}-x_i-1\big),\qquad
+x_i=\overline{\log\pi_{\text{ref}}(\tau_i)}-\overline{\log\pi_\theta(\tau_i)},
+\label{eq:grpo}
+\end{equation}
+with $\overline{\log\pi}$ the mean over assistant tokens, $a_i$ the group-normalised advantage
+and $\pi_{\text{ref}}$ the policy at the start of the iteration (LoRA disabled). A format-halving
+abort guards against collapse; it never triggered. Baselines from this stack
+\citep{chen2026blog}: base multi-turn 0.4648, RFT 0.7295, GRPO 0.7516 (peak, iteration 1) on
+train89, all greedy $\deltaavg$.
+
+\section{A De-contaminated Held-Out Benchmark}
+\label{sec:bench}
+
+\subsection{Construction}
+\label{sec:bench-build}
+
+The held-out tasks come from TACO \citep{taco} (test split; EASY, MEDIUM, MEDIUM\_HARD) and APPS \citep{apps} (test split;
+introductory, interview), none of which was ever used for training. Because these are
+stdin/stdout \emph{programs} while the agent protocol expects a function, we wrap every program
+into \code{solve(stdin\_data:~str)~->~str} with \code{sys.stdin}/\code{sys.stdout} swapped for
+\code{StringIO} and the \code{\_\_main\_\_} guard unfolded via AST. The visible assert, the
+hidden harness and the build-time validator all share one output normalisation (per-line
+\code{rstrip} then \code{strip}), so a task cannot disagree with itself. Reference solutions are
+the dataset's own; candidates (shortest first, at most eight) must pass all selected tests
+within 3\,s per case without a timeout, and the shortest one is kept. Up to 30 tests per task are
+selected by stratified sampling over input size with the problem's sample case always visible.
+
+Bugs are injected with the same AST single-point mutation pipeline used for train89: a mutant
+is accepted only if the visible test fails on it, its hidden pass rate is in $[0,0.95)$ under the
+real grader, and it does not blow up on resources. The reference is normalised with
+\code{ast.unparse} so that the duplicate gate also catches ``copy the fix back with one word
+changed''. Table~\ref{tab:build} gives the yields.
+
+\begin{table}[t]
+\centering\scriptsize
+\caption{Held-out construction. ``Pool'' = wrapped reference solution passes all selected tests;
+``Built'' = an accepted mutant exists. Held-out-ALL is TACO (all built) $\cup$ APPS (277 drawn
+with seed 42, stratified by difficulty).}
+\label{tab:build}
+\begin{tabular}{lrrrl}
+\toprule
+Source & Problems & Pool & Built & Main rejection reasons\\
+\midrule
+TACO E/M/MH & 600 & 281 & 273 & no sol.\ passes all 192; $<5$ tests 73\\
+APPS intro/interview & 3454 & 2418 & 2329 & $<5$ tests 697; first case fails 250; no mutant 89\\
+\midrule
+\textbf{Held-out-ALL} & & & \textbf{550} & TACO 273 (81/96/96) + APPS 277 (230 int./47 intro.)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Contamination quantification}
+\label{sec:contam}
+
+Competition problems older than the model's training cutoff may be memorised. We therefore screen
+the base model on every held-out problem \emph{from scratch} (problem statement only, no buggy
+code): one greedy attempt plus eight samples at temperature 1.0, graded with the same hidden
+tests and duplicate gate. Each task is labelled \emph{memorized} (greedy full pass), \emph{frontier}
+(greedy not full but at least one of eight samples passes) or \emph{unsolved} (nine failures).
+Memorised is an \emph{upper bound} on contamination in the sense of ``already mastered''; it is a
+lower bound on ``has seen the problem''. We report all 550 tasks in the main table and the
+frontier subset as a secondary view, and flag any conclusion that relies on a memorised share above
+30\%. Table~\ref{tab:frontier} gives the strata.
+
+\input{tab_frontier}
+
+The base solves \frontierMemorized{} of the 550 tasks greedily from scratch and at least one of
+nine attempts on \frontierPassAtNine{} of them; \frontierUnsolved{} stay unsolved in all nine. The memorised
+share, 32.9\%, exceeds the threshold fixed in advance, so every held-out conclusion in this paper
+carries the flag \emph{contamination not negligible}: one task in three is already solved by the
+untrained model, and ``has seen the problem'' is a superset of that. The share is uneven (APPS
+38.6\% vs.\ TACO 27.1\%; introductory 51.1\% vs.\ medium-hard 21.9\%), so averages over mixed
+compositions move with the mix, which is one more reason why every comparison below is paired on the
+same 550 tasks. Two facts bound what the screening can and cannot show. First, the base never
+produces the reference solution verbatim from scratch: zero duplicate-gate hits in 550 greedy and
+4{,}400 sampled attempts. Verbatim reproduction observed later (Section~\ref{sec:results-teacher})
+is therefore not the student's own recall. Second, the repair setting differs from the screening
+setting: in a repair episode the policy sees a buggy programme obtained by mutating the reference,
+so a correct single-edit fix can coincide with the reference text; that coincidence is the 3--4\%
+duplicate-gate baseline of the RFT and GRPO checkpoints in Table~\ref{tab:dup}.
+
+The \emph{frontier subset} (memorized $\cup$ frontier, $n=281$) is reported as a secondary view:
+the 269 unsolved tasks contribute a zero to almost every checkpoint and therefore dilute paired
+differences without adding discrimination, whereas on the frontier subset the base solves between
+one and eight of nine attempts. Table~\ref{tab:frontiercontrast} in Section~\ref{sec:results-existing}
+repeats the existing-checkpoint contrasts on this subset, and Table~\ref{tab:strata} cuts every
+checkpoint's score by stratum.
+
+\subsection{Statistical protocol}
+\label{sec:stats}
+
+For every pair of checkpoints on the same task set we compute: the paired mean difference of
+per-task pass rate with a 95\% bootstrap interval over tasks (10{,}000 resamples, seed 0); a
+two-sided sign-flip permutation $p$ (10{,}000 permutations); exact McNemar on full-pass
+discordances; Wilson intervals for rates. With more than one comparison per reference, $p$-values
+are Holm-adjusted. A comparison is \textbf{confirmed} if the interval excludes zero and the
+adjusted $p<0.05$, \textbf{directional} if the interval contains zero but the point estimate has
+the expected sign and $|\deltaavg|\ge 1$ point, and \textbf{null} otherwise. These rules were
+fixed before any evaluation.
+
+\section{Mechanisms Under Test}
+\label{sec:methods}
+
+All arms share train89, every hyper-parameter of \S\ref{sec:setting}, seed 42 and---crucially---the
+\emph{same iteration-0 trajectories} replayed from the historical GRPO run, so the first update
+is exactly paired (the teacher cache is bit-identical across arms). From iteration 1 each arm
+samples on-policy.
+
+\subsection{R0: episode-level GRPO (reference)}
+Group-normalised episode advantage $a_i=(R_i-\mu_g)/(\sigma_g+\epsilon)$; the shaped reward of
+\S\ref{sec:setting}; the k3 KL to the iteration-start policy with $\beta=0.05$.
+
+\subsection{Turn-level credit assignment}
+\label{sec:turn}
+GiGPO-style anchor-state grouping: trajectories of the same task that share the same prefix of
+visible-test verdicts (pass/fail/error after each run) form an anchor group, and each turn
+receives a step-level advantage in addition to the episode one. We re-evaluate the previously
+trained GiGPO checkpoints on the new benchmark (\S\ref{sec:results-existing}) rather than
+retraining, so that the comparison is against the historical run whose train89 numbers are on
+record. An ARPO-style entropy-gated branching sampler was preregistered as exploratory only;
+and \emph{was not run}: it needs the rollout engine to fork sequences at high-entropy turns, which
+the lockstep engine (batched generation, whole-history re-encoding each turn) does not support,
+and the change is an order of magnitude larger than the two mechanisms retrained here. We report no
+directional claim for it.
+
+\subsection{Constraint gating inside advantage construction (G1)}
+\label{sec:gate}
+A trajectory is a \emph{violator} if $r_{\text{format}}=0$, it exceeded a budget, or it hit the
+duplicate gate. Instead of shaping the reward, we (i) normalise compliant trajectories within the
+compliant subset of the group (a lone compliant trajectory gets $a=0$) and (ii) assign every
+violator a fixed negative advantage $a=-\lambda$ ($\lambda=1$). Because all compliant trajectories
+have $r_{\text{format}}=1$ and $r_{\text{over}}=0$, their shaped reward equals
+$r_{\text{pass}}+0.2$, so the within-subset normalisation is \emph{identical} whether one uses
+the shaped or the pure outcome reward; G1 therefore differs from R0 by exactly one mechanism.
+
+\subsection{KL-to-teacher (T1, T2)}
+\label{sec:teacher}
+We replace the inert KL-to-initialisation term by on-policy distillation from a stronger teacher
+$T$ (Qwen3-8B, fp16, run in a separate process once per iteration):
+\begin{equation}
+\mathcal{L}^{T}=-\frac{1}{|M|}\sum_{t\in M} A_t\,\log\pi_\theta(y_t\mid y_{<t}),\qquad
+A_t=\operatorname{clip}\!\big(e^{\,T(y_t\mid y_{<t})-\log\pi_\theta(y_t\mid y_{<t})}-1,\ \max\,20\big),
+\label{eq:opd}
+\end{equation}
+where $M$ is the set of assistant tokens minus \emph{protocol positions} (\S\ref{sec:teacher-diag}).
+The gradient of \eqref{eq:opd} is the REINFORCE estimator of the reverse KL $\mathrm{KL}(\pi\|T)$
+per token, with $\beta_T$ as its weight. The teacher's tokenizer is byte-identical to the
+student's (vocabulary 151{,}936), and the cache stores a SHA-1 of the exact token sequence that is
+asserted at load time. $\beta_T$ is calibrated before training, looking only at log-probabilities:
+$\beta^*=1/\overline{|A_t|}$ rounded to a 1-2-5 mantissa, so that the teacher term has the same
+scale as an outcome advantage of magnitude one. T1 uses $\beta^*$, T2 uses $\beta^*/10$.
+
+\subsection{Teacher-signal diagnostics and the protocol mask}
+\label{sec:teacher-diag}
+Scoring the iteration-0 replay with both models revealed two artefacts that a na\"ive
+implementation would have absorbed into the gradient. First, at the \emph{first token of every
+assistant turn} the teacher's log-probability is $\approx-41$ nats while the student's is
+$\approx-1$: the teacher's chat template makes it expect the single \code{<think>} token at the
+start of a turn, and it assigns $e^{-40}$ to the \code{<} that opens \code{<run\_code>} or
+\code{<answer>}. On all 925 turns of the replay set $x_t=T_t-\log\pi_t\approx-40$, i.e.
+$A_t\approx-1$: a systematic push \emph{down} on every turn-opening token. Second, the SFT-invented
+closing tags are also surprising to the teacher ($x_t\approx-14$ for the \code{>} of
+\code{<run\_code>}, $-8$ to $-17$ for \code{</run\_code>} and \code{</answer>}). These
+disagreements measure format surprise, not competence, so we exclude the first token and the
+opening/closing protocol tags of each turn from $M$. Table~\ref{tab:calib} reports the
+calibration with and without the mask; after masking, teacher and student agree closely on code
+(median $x_t=0.00$), the teacher is higher on 49.5\% of eligible tokens, and
+$\overline{|A_t|}=0.0895$ at clip 20, giving $\beta^*=10$ (T2: $\beta_T=1$). Only 0.023\% of
+tokens are clipped.
+
+\begin{table}[t]
+\centering\small
+\caption{Teacher-signal calibration on the iteration-0 replay (356 trajectories, assistant tokens
+only). Excluding the 6{,}746 protocol positions (6.2\% of assistant tokens) removes the artefact
+mass; the heavy negative tail that remains (q99 $|x_t|=6.6$) is the genuine distillation signal.}
+\label{tab:calib}
+\begin{tabular}{lrr}
+\toprule
+ & All assistant tokens & Eligible (protocol-masked)\\
+\midrule
+tokens & 115{,}352 & 108{,}606\\
+first-token positions ($\overline{x_t}$) & 925 ($-40.2$) & 0\\
+protocol-tag positions ($\overline{x_t}$) & 5{,}821 ($-2.5$) & 0\\
+mean $x_t$ / teacher higher & $-0.65$ / 0.488 & $-0.21$ / 0.495\\
+$\overline{|A_t|}$ (clip 20) & 0.105 & 0.0895\\
+fraction clipped at 20 & 0.023\% & 0.023\%\\
+$\beta^*=1/\overline{|A_t|}$ $\to$ 1-2-5 & $9.5\to 10$ & $11.2\to 10$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Preregistered Protocol}
+\label{sec:protocol}
+The preregistration\footnote{\code{PREREG\_V2.md} in the repository, dated before the first new
+training run.} fixed the questions, the data protocol (\S\ref{sec:bench}), the statistics
+(\S\ref{sec:stats}), the arms and hyper-parameters, and the following decision rules.
+
+\textbf{Fidelity gate.} R0's iteration-0 replay must reproduce the historical replay R0 greedy
+train89 $\deltaavg$ of 0.7401 within $\pm0.01$ before any comparison is read. \textbf{Result:
+passed exactly (0.7401).}
+
+\textbf{Q1/Q2 (existing checkpoints).} Do GRPO and GiGPO gains on train89 transfer to the held-out
+set? Descriptive: report $\deltaavg$ differences with intervals for GRPO vs RFT and GiGPO vs GRPO
+on all 550 tasks and on the frontier subset; state whether the earlier 21-task LCB finding
+(``GiGPO's train89 gain did not transfer'') replicates at $n\ge300$.
+
+\textbf{Q3 (G1 vs R0).} Primary: held-out $\deltaavg$, iteration-0 paired comparison as the main
+test (identical trajectories, the only difference is the advantage construction), then
+iterations 1--3. Confirmed $\Rightarrow$ PASS; directional with improved violation/submit rates
+$\Rightarrow$ directional PASS; otherwise report null.
+
+\textbf{Q4 (T1 vs R0, T1 vs T2).} Same tests. If \code{teacher\_clip\_frac} exceeds 1\% the
+conclusion is downgraded to directional. T2 should be weaker than or equal to T1; if T2 beats T1
+the calibration assumption is falsified and we say so.
+
+All arms save a LoRA per iteration, merge, and evaluate greedily on train89 and held-out-550
+every iteration; the per-iteration evaluation is part of the preregistration, so no checkpoint
+selection is applied afterwards.
+
+\section{Results}
+\label{sec:results}
+
+\input{tab_existing}
+
+\subsection{Existing checkpoints on the held-out set (Q1, Q2)}
+\label{sec:results-existing}
+
+Table~\ref{tab:existing} places every earlier checkpoint on the new benchmark, paired against
+the RFT start that every arm shares. The untrained base model, driven through the same multi-turn
+repair protocol, scores 0.184 (full pass 15.5\%; no answer in 72\% of episodes; $-32.1$ points
+against RFT, 95\% CI $[-36.4,-27.6]$); RFT 0.505; the episode-level replay checkpoint 0.528
+($+2.3$ $[+0.1,+4.7]$, directional after Holm); GRPO iterations 1--3 at 0.576, 0.560 and 0.582,
+all confirmed against RFT ($+7.1$ $[+4.6,+9.7]$, $+5.5$ $[+2.8,+8.2]$ and $+7.7$ $[+4.7,+10.7]$;
+sign-flip $p\le 0.0002$ each, wins/losses 134/40, 129/50 and 143/54). The historical iteration-0 replay checkpoint scores 0.522,
+$-0.6$ $[-2.9,+1.7]$ against the replay R0 checkpoint re-run for this study, which is the
+held-out counterpart of the train89 fidelity gate of Section~\ref{sec:protocol}.
+
+\paragraph{Q1: plain GRPO's gain transfers, and it is not a memorised gain.} On the training pool
+the same contrasts are $+2.3$ $[-1.6,+6.4]$, $+1.4$ $[-3.1,+5.9]$ and $+1.5$ $[-3.1,+6.0]$
+(directional, intervals spanning zero) because 89 tasks saturate at 0.72--0.75; the held-out set
+resolves what train89 could not. On the frontier subset (Table~\ref{tab:frontiercontrast}) the
+gain shrinks to $+3.9$ $[+0.6,+7.1]$, $+3.3$ $[+0.0,+6.6]$ and $+2.3$ $[-1.5,+6.0]$ (iterations
+1--3; none confirmed after Holm), and
+Table~\ref{tab:strata} shows where the remainder comes from: the unsolved stratum, from 0.305
+(RFT) to 0.410--0.438, i.e.\ tasks on which the base model scored zero in nine from-scratch
+attempts, while the memorized stratum moves only from 0.735 to 0.763--0.772, near its ceiling. A
+gain concentrated on tasks the base cannot solve is the opposite of the pattern that
+contamination would produce. The honest summary is therefore narrower than ``GRPO generalises'':
+the mechanism's gain is real off the training pool, but it is a gain on problems the model could
+not solve from scratch, not a sharpening of the frontier it almost solves.
+
+\paragraph{Q2: turn-level credit assignment does not transfer.} The turn-level replay checkpoint
+(replay R1: the GiGPO-style turn-level advantage applied to the same iteration-0 trajectories as
+replay R0) is $-1.7$ $[-3.9,+0.4]$ against its episode-level twin (directional opposite,
+sign-flip $p=0.12$). The historical GiGPO arm, paired against GRPO at the same iteration on all
+550 tasks, is $-0.4$ $[-2.8,+1.9]$ before any on-policy update (iteration 0), $-2.1$
+$[-4.3,+0.1]$ after one on-policy update (directional opposite, $p=0.07$), $-0.4$ $[-2.9,+2.1]$
+after two and $-2.0$ $[-4.6,+0.7]$ after three (null): every interval contains zero and every
+point estimate is negative. On train89 the GiGPO arm had been ahead at its peak (greedy 0.756
+against 0.741 for GRPO in the original run; the same-iteration train89 differences on
+re-evaluation are $+1.4$, $-0.6$, $+1.1$ and $-2.4$ points, all within noise). The earlier 21-task
+LiveCodeBench finding (``GiGPO's train89 gain did not transfer'') therefore replicates at
+$n=550$ with paired intervals: a train-pool advantage of this size is not detectable off the
+training pool, and the point estimate is, if anything, reversed. This part is descriptive---the
+turn-level arm was re-evaluated, not retrained under the paired protocol (Section~\ref{sec:turn})
+---so we report it as the boundary of what the earlier claim can support rather than as a paired
+negative result of the kind the next two subsections give for the gate and the teacher.
+
+\input{tab_arms}
+\input{fig_curves}
+\input{fig_delta}
+
+\subsection{Constraint gating (Q3)}
+\label{sec:results-gate}
+
+\paragraph{Iteration 0 is exactly paired and negative.} On the held-out 550, G1 scores
+0.4790 against R0's 0.5224: $\deltaavg=-4.3$ points, 95\% CI $[-6.9,-1.8]$, Holm-adjusted
+$p<0.01$ --- \emph{confirmed in the opposite direction} to the hypothesis
+(Fig.~\ref{fig:delta}). The full-pass rate barely moves ($-0.5$ points, exact McNemar
+$p=0.77$, discordant pairs 21/24); what disappears is partial credit: tasks with some but not
+all hidden tests passing fall from 119 (R0) to 72 (G1). On train89 the paired difference is
+$-1.1$ $[-3.4,+0.2]$. Behaviourally the loss is a \emph{submission} loss: the fraction of held-out
+episodes that end with a valid answer drops from 70.2\% to 58.7\% and episodes that run out of
+turns without answering rise from 164 to 227 (Table~\ref{tab:behaviour}). The gate was designed to
+teach ``at least submit something legal''; after one update it did the reverse.
+
+\paragraph{Why: the gate removes the implicit compliance credit.} Because both arms consumed the
+same 356 trajectories, the advantage each arm assigned to every trajectory can be reconstructed
+exactly (Table~\ref{tab:advmass}). Under episode-level GRPO the violators pull the group mean
+down, so every compliant trajectory in a mixed group receives a positive advantage merely for
+being compliant; in the ten groups with three compliant trajectories and one violator, 27
+trajectories receive $a>0.1$. Under the gate those compliant trajectories are compared only among
+themselves, and because they mostly all pass, their outcome rewards are identical and their
+advantage is zero: 27 positive trajectories become 7. The five groups with a single compliant
+trajectory and three violators lose their positive signal entirely (the lone compliant trajectory
+is defined to receive $a=0$), and the seven all-violator groups gain 28 trajectories at $a=-1$.
+Over the whole replay set the positive advantage mass is halved (62.9 $\to$ 33.3) and the negative
+mass grows by half ($-62.8\to-94.3$). The update is therefore dominated by negative advantage on
+trajectories whose typical violation is ``used all five runs and emitted a sixth
+\code{<run\_code>} instead of an answer''. Pushing down the tokens of such a trajectory lowers the
+probability of \emph{everything} in it, including the run-turn openers and the feedback-driven
+edits, but there is no token in it whose probability is pushed \emph{up} towards answering at the
+right time; the only trajectories that could carry that positive signal have been zeroed by the
+gate. The same accounting on each arm's own on-policy rollouts at iteration 1 gives a positive-mass
+ratio of 0.43--0.53, so this is not an artefact of the replay set.
+
+\begin{table}[t]
+\centering\small
+\caption{Advantage-mass accounting on the iteration-0 replay (356 trajectories, identical in both
+arms). Each trajectory's advantage is recomputed under the R0 rule (group-normalised shaped reward
+over all four) and under the G1 rule (normalised within the compliant subset, violators at $-1$).
+Top: counts and sums over trajectories with $|a|>0.1$. Bottom: trajectory counts by group
+composition ($C$ compliant, $V$ violators).}
+\label{tab:advmass}
+\begin{tabular}{lrrrr}
+\toprule
+Rule & \multicolumn{2}{c}{positive $a$} & \multicolumn{2}{c}{negative $a$}\\
+ & $n$ & mass & $n$ & mass\\
+\midrule
+R0 (episode GRPO) & 76 & 62.9 & 63 & $-62.8$\\
+G1 (constraint gate) & 42 & 33.3 & 91 & $-94.3$\\
+\bottomrule
+\end{tabular}
+
+\vspace{4pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Group type & $C4\,V0$ & $C3\,V1$ & $C2\,V2$ & $C1\,V3$ & $C0\,V4$\\
+\midrule
+groups & 63 & 10 & 4 & 5 & 7\\
+R0: trajectories with $a>0.1$ & 33 & 27 & 7 & 5 & 4\\
+G1: trajectories with $a>0.1$ & 33 & 7 & 2 & 0 & 0\\
+G1: trajectories at $a=-1$ & 0 & 10 & 8 & 15 & 28\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Iteration 1.} On-policy (each arm sampling from its own iteration-0 merged policy) the
+gap widens rather than closes: on held-out the difference is $-6.9$ points, 95\% CI
+$[-10.3,-3.6]$ (sign-flip $p=0.0001$, confirmed); on train89 $-1.7$ $[-4.6,+0.2]$,
+directional. R0 itself gained $+4.5$ points on held-out over its iteration-0 replay model,
+0.5224 to 0.5675, so the correct reading is not that the gate
+``fails to help'' but that it \emph{forgoes a gain that plain GRPO realises}. The full-pass flips
+remain balanced (38 vs.\ 42, McNemar $p=0.74$) while partial-credit wins/losses are 60/139 ---
+the iteration-0 account (suppressing partial progress without teaching when to submit) carries
+through to the on-policy iterations.
+
+\paragraph{Iteration 2.} The held-out gap narrows to $-4.5$ points, 95\% CI $[-7.8,-1.3]$ (Holm
+$p=0.008$), and on train89 G1 reaches parity with R0 ($+0.7$ $[-1.5,+3.4]$, null). The outcome
+breakdown (Table~\ref{tab:outcomes}) shows what parity hides: on held-out G1 fully solves \emph{more}
+tasks than R0 (243 vs.\ 232) but halves the partially solved ones (82 vs.\ 171) and more than doubles
+the episodes that never submit (202 vs.\ 89, almost all after exhausting the five-run budget). Within
+the compliant-only objective partial credit is not signal; what it learns on the training pool is
+``solve cleanly or do not submit'', which on the harder held-out tasks becomes all-or-nothing.
+
+\input{tab_outcomes}
+
+\paragraph{Iteration 3.} The pattern persists: on held-out $-5.7$ points, 95\% CI $[-9.1,-2.4]$
+(Holm $p=0.0008$ across the four iterations); on train89 $+0.5$ $[-1.8,+3.3]$, null. The outcome
+breakdown is unchanged (239 full solves against R0's 225, but 86 against 202 partial and 190
+against 55 no-submission), and the training-side statistics now separate the arms as well: R0's
+format rate climbs from 90\% to 97\% over the four iterations and its protocol violations fall
+from 61 to 35, while G1's format rate drifts down to 87\% and its violations do not fall
+(61 $\to$ 73). Within the gated objective a violator costs the policy nothing that it can repair,
+because the trajectories that would demonstrate a legal late submission carry zero advantage;
+after four iterations the gate has not won a single paired comparison on either pool. Under the
+preregistered decision rule (\S\ref{sec:protocol}) Q3 is therefore not null but \emph{confirmed
+in the opposite direction}.
+
+\subsection{KL-to-teacher (Q4)}
+\label{sec:results-teacher}
+
+T1 replaces the inert KL anchor with on-policy distillation from Qwen3-8B at $\beta_T=10$. At
+iteration 0 (exactly paired) the held-out difference against R0 is $-3.1$ points, 95\% CI
+$[-6.1,+0.0]$ --- \emph{directional in the opposite direction}, not confirmed; on train89
+$-3.4$ $[-9.0,+1.1]$. The clip fraction is 0.022\%, far below the 1\% downgrade threshold, and
+5.5\% of assistant tokens are protocol-masked, so the calibration held. The behavioural signature
+is distinct from G1's: T1's submission rate drops less (62.2\%) but its \emph{duplicate-gate hits
+double} (17 $\to$ 34 on held-out, 6 $\to$ 11 on train89). The teacher term pulls the student
+towards the token distribution of an 8B model that has, in all likelihood, seen these competition
+problems; the result is code closer to the dataset's reference solution, which the duplicate gate
+then scores at zero. In other words the dense teacher signal is real, dense, and partly
+\emph{anti-correlated with the verifiable reward} precisely on the contaminated part of the
+benchmark.
+
+At iteration 1 the held-out difference becomes $-12.9$ $[-17.1,-8.8]$ (sign-flip $p=0.0001$;
+McNemar 62/89, $p=0.034$) and train89 $-14.3$ $[-22.9,-6.4]$ --- confirmed, and four times the
+iteration-0 magnitude --- with duplicate-gate hits on held-out rising $17 \to 34 \to 65$. The
+training-side rollouts did not collapse (format 90.7\%, pass rate 0.687 on the 89 training tasks),
+so this is the cost of the anchor itself rather than a format breakdown: the dense signal keeps
+pulling towards the reference-solution-like distribution that the gate scores at zero.
+
+At iteration 2 T1 loses a quarter of the held-out score ($-25.6$ points, 95\% CI $[-29.8,-21.1]$;
+train89 $-26.2$ $[-36.0,-16.7]$), and the mechanism becomes explicit: the duplicate gate fires on
+124 of 550 episodes ($22.5\%$, up from $6.2\%$ at iteration 0 and $11.8\%$ at iteration 1, while R0
+stays at 3\% and G1 at 2\%), and \emph{every one of these episodes passes all hidden tests}---the
+policy is reproducing the dataset's reference solution verbatim. Table~\ref{tab:dup} reports what
+the gate hides: scored on the raw hidden tests, T1 would read 0.537 instead of 0.311, so a study
+without the gate would have reported a modest loss instead of a collapse into memorisation. Even
+ungated, T1 trails R0 (0.603), so the gate does not flip the verdict; it makes the channel visible.
+The teacher's own memorisation of these competition problems is being distilled into the student:
+the anchor that was meant to supply dense competence signal where outcome rewards are sparse
+supplies memorised solutions instead, and at $\beta_T=10$ it outruns the outcome reward that
+penalises them.
+
+\input{tab_dup}
+
+At iteration 3 T1 reaches 0.242 on held-out ($-33.5$ points, 95\% CI $[-37.9,-29.1]$; sign-flip
+$p=0.0001$, McNemar 46/153; train89 $-29.0$ $[-38.8,-19.3]$) with the gate firing on 132 of 550
+episodes ($24.0\%$); scored without the
+gate it would read 0.482, still below R0's 0.610. The on-policy training rollouts show the same
+drift (duplicate hits 36 $\to$ 42 $\to$ 54 across iterations 1--3 with format rates of 84--91\%),
+so this is not the format collapse the circuit breaker watches for: the policy is converging
+towards the teacher's memorised solutions while remaining well-formed. The teacher statistics stay
+in their calibrated regime throughout (mean teacher advantage between $-0.014$ and $+0.011$, clipped
+fraction $\leq 0.03\%$, masked fraction 5.4--6.4\%); the signal is behaving exactly as designed, and
+that is the problem.
+
+T2 repeats the T1 set-up at a tenth of the strength ($\beta_T=1$). Its first update is exactly
+paired with T1's and R0's, and at one update the weaker anchor is indistinguishable from the
+stronger one: on held-out it scores 0.4880, $-3.4$ points against R0, 95\% CI $[-6.4,-0.5]$
+(sign-flip $p=0.026$, confirmed opposite; T1 at the same update: 0.4919, $-3.1$), with the
+full-pass flips balanced (32/32, McNemar $p=1$) and the loss carried by partial credit
+(wins/losses 49/88). Its duplicate-gate count on held-out (27) already sits between R0's 17 and
+T1's 34, and on train89 the paired difference is $-4.4$ $[-9.0,-1.0]$, directional.
+
+At iteration 1 the weaker anchor collapses as fast as the stronger one: T2 scores 0.4573 on
+held-out ($-11.0$ points against R0, 95\% CI $[-14.9,-7.1]$; sign-flip $p=0.0001$) and 0.6226 on
+train89 ($-13.7$ $[-21.9,-6.1]$, confirmed), with the duplicate gate firing on 62 of 550 episodes
+($11.3\%$, up from $4.9\%$) --- every one a full hidden-test pass. Paired against T1 at the same
+iteration the difference is $+1.9$ points (interval containing zero, $p=0.16$): the two strengths
+are indistinguishable after one on-policy update, and the share of verbatim reproductions rises in
+lockstep (T1: $6.2\%\to11.8\%$; T2: $4.9\%\to11.3\%$). A tenth of the teacher weight does not
+slow the onset of the channel. The teacher statistics remain calibrated (mean teacher advantage
+$-0.021$, clipped fraction $0.018\%$, masked 5.7\%).
+
+At iteration 2 T2 follows the same trajectory one notch behind T1: held-out 0.3651 ($-20.2$
+points against R0, 95\% CI $[-24.6,-15.8]$; McNemar 53/109), train89 $-21.6$ $[-30.7,-12.9]$, the
+duplicate gate firing on 103 of 550 episodes ($18.7\%$; T1 at the same iteration: $22.5\%$), all
+of them full hidden-test passes, and an ungated score of 0.552 against a gated one of 0.365.
+Paired against T1 at the same iteration T2 is $+5.4$ points better, 95\% CI $[+2.0,+8.8]$:
+the weaker anchor collapses more slowly, but in the same direction, with the same monotone
+signature and the same mechanism. The onset, at iteration 1, was indistinguishable between the
+two strengths; the slope differs by about five points per iteration. The preregistered
+monotonicity check therefore reads: the contamination channel is not an artefact of the
+calibrated strength, only its speed is.
+
+At iteration 3 T2 reaches 0.3324 on held-out ($-24.5$ points against R0, 95\% CI $[-29.0,-19.9]$;
+sign-flip $p=0.0001$, McNemar 62/133; train89 $-23.7$ $[-33.7,-14.2]$) with the gate firing on 118
+of 550 episodes ($21.5\%$, every one a full hidden-test pass; ungated 0.547 against R0's 0.610).
+The per-iteration losses ($-3.4$, $-11.0$, $-20.2$, $-24.5$) trace T1's ($-3.1$, $-12.9$,
+$-25.6$, $-33.5$) one notch behind, and the paired gap to T1 widens from $+1.9$ at iteration 1
+(indistinguishable from zero) to $+5.4$ $[+2.0,+8.8]$ and $+9.0$ $[+5.8,+12.3]$ (sign-flip
+$p=0.0001$, McNemar 58/22; on train89 $+5.3$ $[-1.1,+11.9]$, directional). The teacher statistics
+stay calibrated (mean teacher advantage $-0.015$, clipped fraction $0.01\%$, masked 5.9\%) while
+the training-side pass rate falls to 0.624 and protocol violations rise to 103. Read together, the
+two strengths give the preregistered monotonicity check a clean answer: the channel opens at the
+same update for both (the verbatim share doubles from about 5\% to 11--12\% at the first on-policy
+update in each arm) and only its slope depends on $\beta_T$, by about five points of held-out
+score per iteration. Cutting the teacher weight by ten buys time, not safety.
+
+\subsection{Behavioural diagnostics}
+\label{sec:results-behaviour}
+
+\input{tab_behaviour}
+
+The dominant failure mode on the held-out set is not a wrong fix but \emph{never submitting}:
+of R0's 164 no-answer episodes at iteration 0, 162 consist of five executed runs followed by a
+sixth \code{<run\_code>} turn that the environment refuses, which ends the episode with zero. On
+train89 the same policy (RFT) submits in 89\% of episodes; on the harder held-out tasks it submits
+in 70\%. This budget-exhaustion mode is where most of the headroom lies (the tasks it affects are
+largely unsolved or partial), and both mechanisms tested here, applied for one update, increased
+rather than decreased it (Table~\ref{tab:behaviour}). Context exhaustion is rare (1--2 episodes per
+arm) thanks to the guard of Appendix~\ref{sec:app-infra}.
+
+Over the on-policy iterations the baseline repairs its own weakness: R0's no-answer episodes on
+the held-out set fall from 164 to 97, 89 and 55 (submission rate 70\% to 90\%), and on the
+training pool its format rate climbs from 90\% to 97\% while its protocol violations fall from
+61 to 35. Neither mechanism does. G1's no-answer count stays at 190--227 (submission 59--66\%),
+its training-side format rate drifts down to 87\% and its violations do not fall (61 $\to$ 73):
+within the gated objective a violator costs the policy nothing that it can repair, because the
+trajectories that would demonstrate a legal late submission carry zero advantage. T1's
+no-answer count climbs from 208 to 272 while the duplicate gate fires on almost four times as
+many episodes; its training-side pass rate falls from 0.71 to 0.58 and its violations rise from
+61 to 112, but its format rate stays at 84--91\%, above the circuit-breaker threshold, so the
+collapse is a drift towards the teacher's memorised solutions rather than a format breakdown.
+
+\input{tab_strata}
+
+\paragraph{Where the score moves.} Table~\ref{tab:strata} cuts every held-out score by the base
+model's from-scratch stratum (Table~\ref{tab:frontier}), and the last columns of
+Table~\ref{tab:dup} locate every verbatim episode in the same strata. Three readings follow.
+First, the baseline's gains live on the tasks the base could not solve: R0's improvement over the
+RFT start is concentrated in the unsolved stratum (0.305 $\to$ 0.411) while the memorized stratum
+moves only from 0.735 to 0.768; the historical GRPO checkpoints show the same shape (unsolved
+0.305 $\to$ 0.438, memorized 0.735 $\to$ 0.763). Plain GRPO on this benchmark is not inflating a
+memorised score; it is adding solutions. Second, the teacher arms lose exactly where the baseline
+gains and where the policy was already strong: T1's memorized-stratum score falls from 0.703 to
+0.362 and T2's from 0.681 to 0.443, and T1's unsolved-stratum score halves (0.314 $\to$ 0.165)
+while the policy reproduces the reference solution verbatim on 45 (T1) and 37 (T2) unsolved
+tasks---tasks on which the base scored zero in nine from-scratch attempts. A verbatim reference
+on an unsolved task cannot be the student's own recall; it is the teacher's. This is the
+cross-tabulation the protocol called for once the screening had landed, and it closes the
+alternative explanation that the gated episodes are merely re-derivations of solutions the student
+already owned. Third, constraint gating moves the strata against its intent: G1's unsolved-stratum
+score stays at 0.265--0.313 while R0's rises from 0.319 to 0.411, so the gate withholds credit
+precisely on the hard tasks where a legal late submission would be worth the most.
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\paragraph{The baseline is the bar.} The most consequential number in this study is R0's own: one
+on-policy iteration of plain episode-level GRPO lifts the de-contaminated held-out score by $+4.5$
+points over the RFT checkpoint every arm starts from (0.522 to 0.567), after which it plateaus.
+Against that bar neither mechanism is neutral: constraint gating and KL-to-teacher both
+\emph{lower} the held-out score at every one of the four iterations, with intervals that exclude zero from the
+exactly paired first update onward. The question ``does mechanism X help multi-turn GRPO?'' thus has
+two answers depending on the comparator: against the RFT start, G1 at iteration 2 looks like a
+small gain (0.522 vs.\ 0.492); against the plain-GRPO arm it is a confirmed loss. Only a paired arm
+makes this visible, which is the methodological point of the preregistered protocol.
+
+\paragraph{Why the gate hurts: compliance credit.} On the same trajectories the gate roughly halves
+the positive advantage mass and multiplies the negative mass by 1.5 (Table~\ref{tab:advmass}),
+because the shaped reward of the baseline implicitly pays compliant-but-failing trajectories a
+small positive advantage relative to violators---\emph{compliance credit}. Removing it turns every
+group without a compliant success into pure negative pressure, with no example of a legal
+submission to imitate. What the gated policy learns on the training pool is all-or-nothing: on
+held-out it fully solves slightly more tasks than R0 but halves partial solves and doubles
+non-submission (Table~\ref{tab:outcomes}), and non-submission after exhausting the run budget is
+where most of the remaining headroom lives (\S\ref{sec:results-behaviour}). The negative result is
+specific to this placement of the constraint---a hard gate inside advantage construction; it does
+not rule out constraints that \emph{reward} legal submission (an explicit submit-turn credit or a
+budget-aware shaping term), which the diagnostics suggest but we did not test.
+
+\paragraph{Why the teacher hurts: distillation as a contamination channel.} The dense signal from
+Qwen3-8B is real---the clipped-token fraction never exceeds 0.03\% and the protocol-masked fraction
+stays within 5.4--6.4\%---but part of what it is dense in is the reference solutions of the
+benchmark: the share of held-out episodes on which the student reproduces the dataset's solution
+verbatim rises from 3\% (RFT start and R0 throughout) to 22.5\% after two and 24.0\% after three
+teacher-anchored updates, and every such episode passes all hidden tests (Table~\ref{tab:dup}). The
+duplicate gate at grading
+time is what turns this from a ``moderate loss'' into an identifiable mechanism; without it T1 would
+have been reported at 0.54 instead of 0.31. We take this as a general warning: on public benchmarks
+a stronger teacher is also a stronger memoriser, and KL-to-teacher transfers both. De-contamination
+protocols that screen the \emph{student's} training data do not screen the \emph{teacher's}
+knowledge; a verbatim-reproduction gate in evaluation is the cheapest instrument that catches it.
+The weaker anchor ($\beta_T=1$) opens the same channel at the same speed at the first on-policy
+iteration (verbatim share $4.9\%\to11.3\%$, against T1's $6.2\%\to11.8\%$) and then collapses a
+few points per iteration more slowly ($-20.2$ against $-25.6$ at iteration 2, $-24.5$ against
+$-33.5$ at iteration 3; paired gap $+9.0$ points, CI $[+5.8,+12.3]$), so the mechanism is not an
+artefact of the calibrated strength; only its rate is. The stratum view closes the last
+alternative: 45 of T1's 132 verbatim episodes at iteration 3 (37 of T2's 118) sit on tasks the base
+model failed in all nine from-scratch attempts, so that text cannot have come from the student.
+
+\paragraph{What this study does not establish.} Turn-level credit assignment was only re-evaluated,
+not retrained, and the ARPO-style branching sampler was not built (\S\ref{sec:turn}); our earlier
+train89 result for the GiGPO-style variant and its held-out re-evaluation
+(\S\ref{sec:results-existing}) are descriptive. Both negative results come from one 4B student, one
+seed, four iterations on 89 training tasks, and one preregistered setting each of $\lambda$ and
+$\beta_T$; a smaller $\lambda$, a curriculum, or a teacher that has itself been de-contaminated
+could change the picture, and T2 probes only the $\beta_T$ axis. The violation set conflates
+malformed output with budget exhaustion; a gate that treats them separately was not tested. The
+held-out reference solutions are the datasets' own rather than an official judge, and tasks with
+multiple valid outputs are dropped at build time (192 of 600 TACO problems), which biases the
+benchmark towards unique-output problems. Finally, fp16 and vLLM non-determinism mean that no
+bit-wise reproduction is claimed: two identical greedy evaluations of the same G1 checkpoint
+differed by one task on train89, which is the noise floor behind every ``directional'' verdict here.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We built a de-contaminated 550-task held-out benchmark for multi-turn code repair and ran a
+preregistered, single-variable comparison of two mechanisms that are routinely added to multi-turn
+GRPO---a constraint gate inside advantage construction and a KL-to-teacher anchor---against the
+plain episode-level baseline, with exact pairing at the first update and paired intervals
+throughout. Plain GRPO generalises to the held-out set ($+4.5$ points after one on-policy
+iteration); both mechanisms lower the held-out score with confirmed intervals at every iteration,
+and the behavioural diagnostics explain why: the gate removes the implicit compliance credit that
+teaches partial progress and legal submission, and the teacher transfers its own memorisation of
+the benchmark, which only a verbatim-reproduction gate makes visible.
+A tenth of the teacher weight delays the same collapse without changing its onset, and a third of
+the verbatim episodes land on tasks the student never solved from scratch, so they are the teacher's
+recall. Re-evaluated on the same benchmark, the historical GRPO checkpoints reproduce the
+baseline's gain, the earlier turn-level credit-assignment gain does not transfer, and the
+from-scratch screening shows the baseline's gain concentrated on tasks the base model could not
+solve. Three practices made these
+conclusions checkable rather than arguable: a from-scratch contamination screening of the held-out
+set, a duplicate gate kept in the evaluation path, and a paired plain-GRPO arm as the comparator.
+We release the benchmark construction, the training stack, the preregistration and every
+evaluation record; on one V100 the whole study reruns in about a day.
+
+\appendix
+\section{Infrastructure Findings}
+\label{sec:app-infra}
+
+The study ran on a host with eight V100 32\,GB cards (three allocated to us), a Linux 3.10 kernel and
+a locked docker image (vLLM 1.3.0 with a custom sm\_70 attention kernel, HF/PEFT). Four findings
+cost real time and would silently corrupt results if ignored.
+
+\paragraph{A. Network-namespace creation is kernel-serialised.} The sandbox isolates every execution
+with \code{unshare~ -rn}. On this kernel the creation of a network namespace is serialised inside
+the kernel at about 11 per second. Our build-time validator grades mutants with 24 worker
+processes; under that concurrency a single namespace creation took 2.2\,s on average (4.6\,s worst),
+which pushed the 3\,s per-case timeout into \emph{fake} timeouts for 159 of 290 candidates. The
+repair is to separate trusted from untrusted code: build-time validation (dataset and mutant code)
+runs with \code{RLIMIT} but without the namespace, after which 0 of 290 time out; the rollout
+grading path, which executes model-generated code, is unchanged.
+
+\paragraph{B. Default seccomp silently disables the sandbox.} Docker's default seccomp profile
+blocks \code{unshare}, and the sandbox degrades gracefully---it reports that network isolation is
+off and keeps running. A container launched without
+\code{--security-opt seccomp=unconfined} therefore trains against a \emph{different} environment
+than the one documented. The sandbox returns an explicit \code{netns} flag with every execution,
+and the environment self-test reports isolation-dependent checks as \emph{skipped}, never as passed,
+when the flag is off.
+
+\paragraph{C. Process lifecycle.} Three failure modes: (i) \code{docker run --rm} combined with a
+background shell or a pipe kills the container silently when the docker client dies (no traceback;
+use \code{-d~--name}); (ii) building the vLLM engine from a thread that has already started other
+threads deadlocks in \code{EngineCore} fork on 4 of 4 attempts, fixed by
+\code{VLLM\_WORKER\_MULTIPROC\_METHOD=spawn}; (iii) a long script that loads an engine, uses a
+\code{multiprocessing.Pool}, then releases the engine can hang at 100\% CPU in \code{del llm}. The
+robust pattern is to split generation (GPU) and grading (CPU) into separate processes---we use it
+for the contamination screening. Where grading must stay in-process (the training loop), a
+\code{spawn}-context pool is safe where a \code{fork} pool is not, but spawned workers re-import
+the entry script, so every entry point needs a \code{\_\_name\_\_}/\code{\_\_main\_\_} guard or the whole
+script re-runs inside each worker. (iv) The engine can abort \emph{at interpreter exit} (an
+\code{EngineCore} teardown race, ``terminate called without an active exception'', SIGABRT) after
+all work has been flushed to disk; a child that has already written its output then exits non-zero
+and a \code{check=True} parent tears down a multi-hour run --- which is exactly what happened to T1
+at iteration 2, after its teacher cache was complete. Children now \code{\_exit(0)} after flushing,
+the parent judges success by the completeness of the output file rather than the exit code, and the
+loop has a \code{--start-iter} resume path that is bit-equivalent to the uninterrupted run (the
+training base of iteration $k$ is the iteration-$k{-}1$ merged policy either way, and the iteration's
+trajectories are dumped before training, so they are reused rather than resampled). A sibling
+failure: vLLM checks free memory \emph{at start-up} against a fixed utilisation, and in an
+on-policy iteration the parent process retains a few GiB, so the iteration-3 teacher pass of T2
+died 0.76\,GiB short and took the arm with it; the teacher phase now waits for memory to settle,
+adapts its utilisation to what is free, and retries, and the arm resumed from its dumped
+trajectories. (v) The custom
+sm\_70 attention kernel allocates workspace lazily as the batch shape grows: with
+\code{gpu\_memory\_utilization}~=~0.9 the from-scratch screening (550 prompts of up to 8k tokens,
+eight samples each) died after 104 prompts with 24\,MiB free and a failed 108\,MiB allocation,
+whereas every stage of the study at 0.7 has been stable; on this kernel the KV cache must leave
+roughly a third of the card unused.
+
+\paragraph{D. Context-budget guard.} The repair prompts of the held-out set are long (median 1{,}065
+tokens, maximum 7{,}842 for a TACO task whose statement alone is several thousand tokens). After
+one or two runs the appended code and feedback push the prompt past the 8{,}192-token context, and
+vLLM raises a validation error that aborts the whole evaluation---our first R0 and G1 runs both died
+14 minutes into the held-out evaluation. The rollout now finalises any sequence whose prompt plus
+the generation budget exceeds the context as \emph{context exhausted} (no answer, pass rate 0), with
+the same rule for every checkpoint; the first turn is still generated when the prompt itself fits,
+because the engine clamps the generation budget to what remains. The number of exhausted episodes is
+reported per checkpoint.
+
+\paragraph{E. Reproducibility hygiene.} Every iteration is dumped as per-turn trajectories before
+training so that crashes can be replayed; the iteration-0 replay used for exact pairing in this
+study is that dump. Reference-model log-probabilities come from the same weights with the adapter
+disabled, so the KL term costs no extra memory. EvalPlus-style hidden tests are never placed in a
+prompt, and the duplicate gate is applied at grading time only.
+
+\begin{thebibliography}{40}
+\small
+\bibitem[Shao et al.(2024)]{grpo} Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song,
+Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y.K. Li, Y. Wu, Daya Guo. DeepSeekMath: Pushing the Limits
+of Mathematical Reasoning in Open Language Models. arXiv:2402.03300.
+\bibitem[Yu et al.(2025)]{dapo} Qiying Yu, Zheng Zhang, Ruofei Zhu, Yufeng Yuan, Xiaochen Zuo,
+Yu Yue, Tiantian Fan, Gaohong Liu, Lingjun Liu, Xin Liu, et al. DAPO: An Open-Source LLM
+Reinforcement Learning System at Scale. arXiv:2503.14476.
+\bibitem[Liu et al.(2025a)]{drgrpo} Zichen Liu, Changyu Chen, Wenjun Li, Penghui Qi, Tianyu Pang,
+Chao Du, Wee Sun Lee, Min Lin. Understanding R1-Zero-Like Training: A Critical Perspective.
+arXiv:2503.20783.
+\bibitem[Zheng et al.(2025)]{gspo} Chujie Zheng, Shixuan Liu, Mingze Li, Xiong-Hui Chen, Bowen Yu,
+Chang Gao, Kai Dang, Yuqiong Liu, Rui Men, An Yang, et al. Group Sequence Policy Optimization.
+arXiv:2507.18071.
+\bibitem[MiniMax et al.(2025)]{cispo} MiniMax, Aonian Li, Bangwei Gong, Bo Yang, Boji Shan, Chang Liu,
+Chengwen Si, Chizhou Xu, Daniel Li, Entity Fan, et al. MiniMax-M1: Scaling Test-Time Compute
+Efficiently with Lightning Attention. arXiv:2506.13585.
+\bibitem[Feng et al.(2025)]{gigpo} Lang Feng, Zhenghai Xue, Tingcong Liu, An Zhang, Yuxin Chen,
+Chao Du, Bo An, Min Lin. Group-in-Group Policy Optimization for LLM Agent Training.
+arXiv:2505.10978.
+\bibitem[Dong et al.(2025)]{arpo} Guanting Dong, Hangcheng Li, Jiazheng Kang, Yuyao Zhang, Zichen Wen,
+Yuchen Cui, Weipeng Chen, Ce Hu, Yupeng Su, Yuanhai Xue, et al. Agentic Reinforced Policy
+Optimization. arXiv:2507.19849.
+\bibitem[Liu et al.(2025b)]{istar} Xiaoqian Liu, Ke Wang, Yuchuan Wu, et al. Agentic Reinforcement
+Learning with Implicit Step Rewards. arXiv:2509.19199.
+\bibitem[Ji et al.(2025)]{treegrpo} Yuxiang Ji, Ziyu Ma, Yong Wang, Guanhua Chen, Xiangxiang Chu,
+et al. Tree Search for LLM Agent Reinforcement Learning. arXiv:2509.21240.
+\bibitem[Shen et al.(2025)]{carl} Leyang Shen, Yang Zhang, Chun Kai Ling, Xiaoyan Zhao, Tat-Seng Chua.
+CARL: Criticality-Aware Agentic Reinforcement Learning. arXiv:2512.04949.
+\bibitem[Wang et al.(2025a)]{igpo} Guoqing Wang, Sunhao Dai, Guangze Ye, et al. Information Gain-based
+Policy Optimization: A Simple and Effective Approach for Multi-Turn Search Agents.
+arXiv:2510.14967.
+\bibitem[Wang et al.(2025b)]{stepsearch} Ziliang Wang, Xuhui Zheng, Kang An, et al. StepSearch:
+Igniting LLMs Search Ability via Step-Wise Proximal Policy Optimization. arXiv:2505.15107.
+\bibitem[Jin et al.(2025)]{searchr1} Bowen Jin, Hansi Zeng, Zhenrui Yue, Jinsung Yoon, Sercan Arik,
+Dong Wang, Hamed Zamani, Jiawei Han. Search-R1: Training LLMs to Reason and Leverage Search
+Engines with Reinforcement Learning. arXiv:2503.09516.
+\bibitem[Girgis et al.(2026)]{cgrpo} Roger Girgis, Rodrigue de Schaetzen, Luke Rowe, et al.
+Constrained Group Relative Policy Optimization. arXiv:2602.05863.
+\bibitem[Lu(2025)]{opd} Kevin Lu (Thinking Machines Lab). On-Policy Distillation. Blog post,
+27 October 2025. \url{https://thinkingmachines.ai/blog/on-policy-distillation/}.
+\bibitem[Agarwal et al.(2023)]{gkd} Rishabh Agarwal, Nino Vieillard, Yongchao Zhou, Piotr Stanczyk,
+Sabela Ramos, Matthieu Geist, Olivier Bachem. On-Policy Distillation of Language Models:
+Learning from Self-Generated Mistakes. arXiv:2306.13649.
+\bibitem[Yue et al.(2025)]{limitrlvr} Yang Yue, Zhiqi Chen, Rui Lu, et al. Does Reinforcement
+Learning Really Incentivize Reasoning Capacity in LLMs Beyond the Base Model? arXiv:2504.13837.
+\bibitem[Liu et al.(2025c)]{prorol} Mingjie Liu, Shizhe Diao, Ximing Lu, et al. ProRL: Prolonged
+Reinforcement Learning Expands Reasoning Boundaries in LLMs. arXiv:2505.24864.
+\bibitem[Zhang et al.(2026)]{twoverdicts} Zhenhao Zhang, Hancen Fan, Xinyi Yang, et al. One Model,
+Two Verdicts: When GRPO Sharpens and When It Expands, Measured Against Exact Luck Baselines.
+arXiv:2612.19439.
+\bibitem[Jain et al.(2025a)]{mucode} Arnav Kumar Jain, Gonzalo Gonzalez-Pumariega, Wayne Chen,
+Alexander M. Rush, Wenting Zhao, et al. Multi-Turn Code Generation Through Single-Step Rewards.
+arXiv:2502.20380.
+\bibitem[Sheng et al.(2024)]{verl} Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang,
+Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu. HybridFlow: A Flexible and Efficient RLHF Framework.
+arXiv:2409.19256.
+\bibitem[Fu et al.(2025)]{areal} Wei Fu, Jiaxuan Gao, Xujie Shen, Chen Zhu, Zhiyu Mei, et al.
+AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning.
+arXiv:2505.24298.
+\bibitem[Cao et al.(2025)]{skyrl} Shiyi Cao, Dacheng Li, Fangzhou Zhao, et al. SkyRL-Agent:
+Efficient RL Training for Multi-turn LLM Agent. arXiv:2511.16108.
+\bibitem[Jain et al.(2024)]{lcb} Naman Jain, King Han, Alex Gu, Wen-Ding Li, Fanjia Yan, Tianjun
+Zhang, Sida Wang, Armando Solar-Lezama, Koushik Sen, Ion Stoica. LiveCodeBench: Holistic and
+Contamination Free Evaluation of Large Language Models for Code. arXiv:2403.07974.
+\bibitem[Badertdinov et al.(2025)]{swerebench} Ibragim Badertdinov, Alexander Golubev, Maksim
+Nekrashevich, Anton Shevtsov, Simon Karasik, et al. SWE-rebench: An Automated Pipeline for Task
+Collection and Decontaminated Evaluation of Software Engineering Agents. arXiv:2505.20411.
+\bibitem[Zhang et al.(2025)]{swebenchlive} Linghao Zhang, Shilin He, Chaoyun Zhang, Yu Kang, Bowen Li,
+et al. SWE-bench Goes Live! arXiv:2505.23419.
+\bibitem[Jain et al.(2025b)]{r2egym} Naman Jain, Jaskirat Singh, Manish Shetty, Liang Zheng, Koushik
+Sen, Ion Stoica. R2E-Gym: Procedural Environments and Hybrid Verifiers for Scaling Open-Weights
+SWE Agents. arXiv:2504.07164.
+\bibitem[Yang et al.(2025)]{swesmith} John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret,
+Shunyu Yao, Karthik Narasimhan, Ofir Press. SWE-smith: Scaling Data for Software Engineering
+Agents. arXiv:2504.21798.
+\bibitem[Wei et al.(2025)]{swerl} Yuxiang Wei, Olivier Duchenne, Jade Copet, Quentin Carbonneaux,
+Lingming Zhang, Daniel Fried, Sida Wang, Linxi Fan, Nadav Polliart, Guillaume Lajoie, et al.
+SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution.
+arXiv:2502.18449.
+\bibitem[Liu et al.(2023)]{evalplus} Jiawei Liu, Chunqiu Steven Xia, Yuyao Wang, Lingming Zhang. Is
+Your Code Generated by ChatGPT Really Correct? Rigorous Evaluation of Large Language Models for
+Code Generation (EvalPlus). arXiv:2305.01210.
+\bibitem[Li et al.(2023)]{taco} Rongao Li, Jie Fu, Bo-Wen Zhang, Tao Huang, Zhihong Sun, Chen Lyu,
+et al. TACO: Topics in Algorithmic COde Generation Dataset. arXiv:2312.14852.
+\bibitem[Hendrycks et al.(2021)]{apps} Dan Hendrycks, Steven Basart, Saurav Kadavath, Mantas Mazeika,
+Akul Arora, Ethan Guo, Collin Burns, Samir Puranik, Horace He, Dawn Song, Jacob Steinhardt.
+Measuring Coding Challenge Competence with APPS. NeurIPS 2021. arXiv:2105.09938.
+\bibitem[Chen(2026)]{chen2026blog} Liang Chen. agentic-rl: a self-built lightweight agentic-RL
+training stack for multi-turn GRPO (code-repair and retrieval agents), with experiment logs
+(C4\_README, M0\_README) and technical blogs, in Chinese. GitHub repository
+\url{https://github.com/chenliang19912/agentic-rl}, 2026.
+\end{thebibliography}
+\end{document}

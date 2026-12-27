@@ -32,3 +32,13 @@ __pycache__/
 c4_lcb_probe.py
 c4_lcb_probe2.py
 c4_lcb_debug.py
+
+# ---- 论文编译中间产物（tectonic --keep-logs；main.pdf 入库）----
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.xdv
+
+# ---- OSS 传输记录（内部清单，不入库）----
+oss_upload_*.log
+checkpoints_oss_manifest_*.txt
