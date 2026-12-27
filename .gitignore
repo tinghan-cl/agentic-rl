@@ -42,3 +42,6 @@ paper/*.xdv
 # ---- OSS 传输记录（内部清单，不入库）----
 oss_upload_*.log
 checkpoints_oss_manifest_*.txt
+
+# ---- arXiv 提交套件（由 paper/ 源码派生，不入库）----
+paper/arxiv/
