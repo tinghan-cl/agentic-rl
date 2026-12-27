@@ -245,4 +245,4 @@ run3 各 checkpoint 贪心复评：**iter0（26.60）> iter1（26.20）> iter2�
 
 Search-R1（arXiv 2503.09516，本线直接对标的多跳检索 RL 范式）→ ReSearch/DeepRetrieval 系迭代 → Search-R1++（arXiv 2602.19526，多轮搜索场景 REINFORCE/PPO/GRPO 系统对比，本文第五节的对照对象与其结论方向相反）→ DAPO（arXiv 2503.14476，动态采样思想，本文零优势过滤的同源实现）→ GiGPO/Tree-GRPO（turn 级优势估计，本栈后续在代码环境上做了 GiGPO 式改造）。
 
-代码、实验日志（含全部踩坑记录）、复现命令都在仓库：`github.com/chenliang19912/agentic-rl`。欢迎拍砖。
+代码、实验日志（含全部踩坑记录）、复现命令都在仓库：`github.com/tinghan-cl/agentic-rl`。欢迎拍砖。
